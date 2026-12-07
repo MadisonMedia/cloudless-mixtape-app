@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/sendspin-probe", "crates/mixtape-core", "src-tauri"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+sendspin = { git = "https://github.com/Sendspin/sendspin-rs", rev = "e9a2cdb86d40c624b0fc6a423f375044cf6a4ae6" }
+tokio = { version = "1", features = ["full"] }
+log = "0.4"
+env_logger = "0.11"
+parking_lot = "0.12"

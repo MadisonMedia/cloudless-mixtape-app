@@ -1,0 +1,15 @@
+[package]
+name = "mixtape-core"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Mixtape App core: Sendspin player and playback, independent of the UI"
+
+[dependencies]
+sendspin.workspace = true
+tokio.workspace = true
+log.workspace = true
+parking_lot.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

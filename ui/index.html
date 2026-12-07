@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="de">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Mixtape Dev</title>
+<style>body{font-family:system-ui,sans-serif;margin:1.5rem;background:#111;color:#eee}button{font-size:1.1rem;padding:.6rem 1rem;margin:.3rem 0}pre{white-space:pre-wrap;font-size:.85rem;background:#222;padding:.6rem}</style>
+</head>
+<body>
+<h1>Mixtape Dev</h1>
+<p>Prototyp Stufe 0. Die Wiedergabe läuft im Dienst, nicht in dieser Seite.</p>
+<pre id="status">…</pre>
+<script>
+const invoke = window.__TAURI__?.core?.invoke;
+async function refresh() {
+  if (!invoke) { document.getElementById('status').textContent = 'Tauri-Brücke fehlt'; return; }
+  try { document.getElementById('status').textContent = await invoke('core_status'); }
+  catch (e) { document.getElementById('status').textContent = 'Fehler: ' + e; }
+}
+setInterval(refresh, 1000); refresh();
+</script>
+</body>
+</html>

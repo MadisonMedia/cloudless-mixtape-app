@@ -1,0 +1,14 @@
+[package]
+name = "sendspin-probe"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Stage 0 probe: connects to Music Assistant as a Sendspin player and measures how far ahead audio arrives"
+
+[dependencies]
+sendspin.workspace = true
+tokio.workspace = true
+log.workspace = true
+env_logger.workspace = true
+parking_lot.workspace = true

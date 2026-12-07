@@ -1,0 +1,7 @@
+/target/
+**/gen/android/**/build/
+**/gen/android/.gradle/
+**/gen/schemas/
+*.keystore
+*.jks
+local.properties
