@@ -7,6 +7,26 @@ mod android;
 /// Default server for the stage 0 prototype.
 pub const DEFAULT_SERVER: &str = "ws://homeassistant.local:8927/sendspin";
 
+/// Endpoints for the prototype: `dev.json` (`{"endpoints":[{"url":…,"token":…}]}`, pushed
+/// to the device, never part of the repo or the APK) or just the LAN default.
+pub fn endpoints_from(path: &std::path::Path) -> Vec<mixtape_core::Endpoint> {
+    #[derive(serde::Deserialize)]
+    struct DevConfig {
+        endpoints: Vec<mixtape_core::Endpoint>,
+    }
+    match std::fs::read_to_string(path).map(|text| serde_json::from_str::<DevConfig>(&text)) {
+        Ok(Ok(config)) if !config.endpoints.is_empty() => {
+            log::info!("{} endpoints from {}", config.endpoints.len(), path.display());
+            config.endpoints
+        }
+        Ok(Err(e)) => {
+            log::error!("invalid {}: {e}", path.display());
+            vec![mixtape_core::Endpoint { url: DEFAULT_SERVER.into(), token: None }]
+        }
+        _ => vec![mixtape_core::Endpoint { url: DEFAULT_SERVER.into(), token: None }],
+    }
+}
+
 #[tauri::command]
 fn core_status() -> String {
     mixtape_core::status_json()
@@ -37,7 +57,7 @@ pub fn run() {
                     .unwrap_or_default()
                     .join(".local/share/cloudless/mixtape-app/desktop");
                 mixtape_core::start(mixtape_core::Config {
-                    server_url: DEFAULT_SERVER.into(),
+                    endpoints: endpoints_from(&data_dir.join("dev.json")),
                     name: "Mixtape App (Desktop)".into(),
                     data_dir,
                     buffer_mb: 64,

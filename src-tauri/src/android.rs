@@ -29,10 +29,11 @@ pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackServic
         log::error!("android context not initialised; start the app before the service");
         return 0;
     }
+    let files_dir = std::path::PathBuf::from(files_dir);
     let started = mixtape_core::start(mixtape_core::Config {
-        server_url: crate::DEFAULT_SERVER.into(),
+        endpoints: crate::endpoints_from(&files_dir.join("dev.json")),
         name,
-        data_dir: std::path::PathBuf::from(files_dir).join("sendspin"),
+        data_dir: files_dir.join("sendspin"),
         buffer_mb: 64,
     });
     log::info!("core start requested, newly started: {started}");
