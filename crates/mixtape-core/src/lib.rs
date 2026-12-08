@@ -97,6 +97,7 @@ struct Inner {
 }
 
 struct Core {
+    data_dir: PathBuf,
     inner: Arc<Mutex<Inner>>,
     commands: mpsc::UnboundedSender<Command>,
     reconnect: Arc<tokio::sync::Notify>,
@@ -117,11 +118,13 @@ pub fn start(config: Config) -> bool {
         let thread_reconnect = reconnect.clone();
         let endpoints = Arc::new(Mutex::new(config.endpoints.clone()));
         let thread_endpoints = endpoints.clone();
+        let data_dir = config.data_dir.clone();
         std::thread::Builder::new()
             .name("mixtape-core".into())
             .spawn(move || run(config, thread_inner, rx, thread_reconnect, thread_endpoints))
             .expect("spawn core thread");
         Core {
+            data_dir,
             inner,
             commands: tx,
             reconnect,
@@ -154,6 +157,20 @@ pub fn status() -> Status {
         }
     }
     status
+}
+
+/// The id Music Assistant knows this player by: the public half of the key sendspin-rs keeps
+/// in the data directory, URL-safe base64. None until the core connected once and made the key.
+pub fn sendspin_id() -> Option<String> {
+    use base64::Engine as _;
+    static ID: OnceLock<String> = OnceLock::new();
+    if let Some(id) = ID.get() {
+        return Some(id.clone());
+    }
+    let core = CORE.get()?;
+    let private: [u8; 32] = std::fs::read(core.data_dir.join("keypair")).ok()?.try_into().ok()?;
+    let public = curve25519_dalek::MontgomeryPoint::mul_base_clamped(private).to_bytes();
+    Some(ID.get_or_init(|| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(public)).clone())
 }
 
 /// Current state as JSON.

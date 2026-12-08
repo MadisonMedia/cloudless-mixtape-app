@@ -164,6 +164,7 @@ pub fn status_json() -> String {
         "ma_expires_at": stored.ma.as_ref().and_then(|ma| ma.expires_at),
         "endpoints": stored.ma.as_ref().map(|ma| ma.endpoints.clone()),
         "device_name": session.device_name,
+        "sendspin_id": mixtape_core::sendspin_id(),
         "busy": *session.busy.lock(),
         "error": session.last_error.lock().clone(),
     })

@@ -17,10 +17,21 @@ interface SessionStatus {
   user?: string | null;
   busy?: string | null;
   error?: string | null;
+  device_name?: string;
+  sendspin_id?: string | null;
+}
+
+/** What the card gets beside `hass` inside the app; see `MixtapeApp` in the card. */
+interface MixtapeApp {
+  sendspin_id: string | null;
+  device_name: string;
+  user: string | null;
+  ha_url: string;
+  sign_out(): Promise<void>;
 }
 
 /** The card element, as the Mixtape bundle defines it. */
-type Panel = HTMLElement & { hass?: AppHass; narrow?: boolean };
+type Panel = HTMLElement & { hass?: AppHass & { mixtape_app?: MixtapeApp }; narrow?: boolean };
 
 const invoke = window.__TAURI__?.core.invoke;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -29,6 +40,8 @@ let working = false;
 let connecting = false;
 let connection: Connection | undefined;
 let panel: Panel | undefined;
+let hass: AppHass | undefined;
+let app: MixtapeApp | undefined;
 
 async function status(): Promise<SessionStatus> {
   return JSON.parse(await invoke!<string>("session_status"));
@@ -62,6 +75,7 @@ async function refresh(): Promise<void> {
   }
   $("busy").textContent = s.busy ? `${s.busy} …` : "";
   if (s.signed_in) {
+    updateApp(s);
     if (!connection && !connecting) void startCard();
     if (connection) $("error").textContent = "";
   } else {
@@ -78,13 +92,14 @@ async function startCard(): Promise<void> {
   connecting = true;
   $("busy").textContent = "Verbinde mit Home Assistant …";
   try {
-    connection = await connectHass(access, (hass) => {
+    connection = await connectHass(access, (next) => {
+      hass = next;
       if (!panel) {
         panel = document.createElement("cloudless-mixtape-panel") as Panel;
         panel.narrow = false;
         $("card").replaceChildren(panel);
       }
-      panel.hass = hass;
+      publish();
     });
     $("busy").textContent = "";
     $("error").textContent = "";
@@ -101,10 +116,42 @@ async function startCard(): Promise<void> {
   connecting = false;
 }
 
+/** The app's part of `hass`; a new object only when something in it changed. */
+function updateApp(s: SessionStatus): void {
+  const next = {
+    sendspin_id: s.sendspin_id ?? null,
+    device_name: s.device_name ?? "",
+    user: s.user ?? null,
+    ha_url: s.ha_url ?? "",
+  };
+  if (app && Object.entries(next).every(([key, value]) => app![key as keyof typeof next] === value)) return;
+  app = { ...next, sign_out: signOut };
+  publish();
+}
+
+function publish(): void {
+  if (panel && hass) panel.hass = { ...hass, mixtape_app: app };
+}
+
+async function signOut(): Promise<void> {
+  working = true;
+  try {
+    stopCard();
+    await invoke!("logout");
+  } catch (err) {
+    $("error").textContent = String(err);
+  } finally {
+    working = false;
+    void refresh();
+  }
+}
+
 function stopCard(): void {
   connection?.close();
   connection = undefined;
   panel = undefined;
+  hass = undefined;
+  app = undefined;
   $("card").replaceChildren();
 }
 
@@ -129,18 +176,7 @@ $("go").addEventListener("click", async () => {
 $("url").addEventListener("keydown", (e) => {
   if (e.key === "Enter") $("go").click();
 });
-$("out").addEventListener("click", async () => {
-  working = true;
-  try {
-    stopCard();
-    await invoke!("logout");
-  } catch (err) {
-    $("error").textContent = String(err);
-  } finally {
-    working = false;
-    void refresh();
-  }
-});
+$("out").addEventListener("click", () => void signOut());
 
 show("none");
 setInterval(refresh, 1000);
