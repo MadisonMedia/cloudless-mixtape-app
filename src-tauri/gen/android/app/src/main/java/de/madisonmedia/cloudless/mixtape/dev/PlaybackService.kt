@@ -3,7 +3,10 @@ package de.madisonmedia.cloudless.mixtape.dev
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
@@ -20,6 +23,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.SimpleBasePlayer
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSession.MediaItemsWithStartPosition
 import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -38,13 +42,64 @@ class PlaybackService : MediaSessionService() {
     super.onCreate()
     System.loadLibrary("mixtape_app_lib")
     val name = "Pixel (Mixtape App)"
-    if (!nativeStart(filesDir.absolutePath, name, Build.MODEL)) {
+    // Also without the app: a media button can start the service after the process ended.
+    if (!nativeStart(applicationContext, filesDir.absolutePath, name, Build.MODEL)) {
       Log.e(TAG, "core did not start")
     }
+    nativeSetVolume(deviceVolume())
     watchNetwork()
-    val p = CorePlayer(Looper.getMainLooper(), ::onPlayingChanged)
+    registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+    val p = CorePlayer(Looper.getMainLooper(), ::onPlayingChanged, ::onStatus, ::onPlayPressed)
     player = p
-    session = MediaSession.Builder(this, p).build()
+    session = MediaSession.Builder(this, p)
+      .setCallback(object : MediaSession.Callback {
+        // A media button after the process ended, or the media controls after a restart of
+        // the phone: the phone's queue in Music Assistant goes on where it stopped.
+        override fun onPlaybackResumption(
+          mediaSession: MediaSession,
+          controller: MediaSession.ControllerInfo,
+          isForPlayback: Boolean,
+        ): ListenableFuture<MediaItemsWithStartPosition> {
+          Log.i(TAG, "playback resumption (for playback: $isForPlayback)")
+          return Futures.immediateFuture(MediaItemsWithStartPosition(listOf(p.currentItem()), 0, 0))
+        }
+      })
+      .build()
+  }
+
+  // --- Volume ------------------------------------------------------------------------------
+  // Music Assistant's volume for this phone is the media volume, not a gain on top of it.
+  private var lastVolumeSeq = -1L
+  private var reportedVolume = -1
+
+  private fun audioManager() = getSystemService(AudioManager::class.java)
+
+  private fun deviceVolume(): Int {
+    val am = audioManager()
+    val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+    return Math.round(am.getStreamVolume(AudioManager.STREAM_MUSIC) * 100f / max)
+  }
+
+  private fun onStatus(status: JSONObject) {
+    val seq = status.optLong("volume_seq", 0)
+    if (lastVolumeSeq >= 0 && seq != lastVolumeSeq) {
+      // Music Assistant set a volume: the phone follows.
+      val am = audioManager()
+      val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+      val index = Math.round(status.optInt("volume", 0) * max / 100f)
+      if (index != am.getStreamVolume(AudioManager.STREAM_MUSIC)) {
+        Log.i(TAG, "volume from Music Assistant: index $index of $max")
+        am.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0)
+      }
+      reportedVolume = deviceVolume()
+    }
+    lastVolumeSeq = seq
+    // The phone's own changes (keys, another output such as headphones) go to Music Assistant.
+    val volume = deviceVolume()
+    if (volume != reportedVolume) {
+      reportedVolume = volume
+      nativeSetVolume(volume)
+    }
   }
 
   // --- Network -----------------------------------------------------------------------------
@@ -80,56 +135,120 @@ class PlaybackService : MediaSessionService() {
     networkCallback = callback
   }
 
-  // --- Audio focus -------------------------------------------------------------------------
-  // Since Android 12 an app playing without focus is muted when another app takes it.
-  // Prototype policy: lasting loss pauses (in MA, i.e. the whole group), transient loss pauses
-  // and resumes afterwards, ducking is left to the system.
+  // --- Interruptions ----------------------------------------------------------------------
+  // Alone the phone pauses its queue in Music Assistant; in a group only the phone goes quiet
+  // and the others play on. A short interruption (call) resumes afterwards, a lasting one
+  // (another music app, headphones unplugged) does not. Announcements only duck (by the system).
   private var focusRequest: AudioFocusRequest? = null
-  private var resumeOnGain = false
   private var destroyed = false
+  private var playing = false
+  /** Paused in Music Assistant for a short interruption: play again when it ends. */
+  private var resumeOnGain = false
+  /** Quiet only on this phone because of an interruption while in a group. */
+  private var silenced = false
+  /** The silence ends by itself when the interruption ends. */
+  private var unsilenceOnGain = false
+  /** Counts interruptions, so a late answer about the group does not act on an old one. */
+  private var interruption = 0
+  private val main = Handler(Looper.getMainLooper())
 
   private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
     if (destroyed) return@OnAudioFocusChangeListener
     when (change) {
-      AudioManager.AUDIOFOCUS_LOSS -> {
-        Log.i(TAG, "audio focus lost, pausing")
-        resumeOnGain = false
-        nativeCommand(1)
-      }
-      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-        Log.i(TAG, "audio focus lost transiently, pausing")
-        resumeOnGain = true
-        nativeCommand(1)
-      }
+      AudioManager.AUDIOFOCUS_LOSS -> interrupt("audio focus lost", transient = false)
+      AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> interrupt("audio focus lost for a moment", transient = true)
       AudioManager.AUDIOFOCUS_GAIN -> {
         if (resumeOnGain) {
-          Log.i(TAG, "audio focus regained, resuming")
+          Log.i(TAG, "audio focus back, playing again")
           resumeOnGain = false
           nativeCommand(0)
+        }
+        if (silenced && unsilenceOnGain) {
+          Log.i(TAG, "audio focus back, sound on again")
+          unsilence()
         }
       }
     }
   }
 
+  private val noisyReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+      if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && playing && !silenced) {
+        interrupt("headphones gone", transient = false)
+      }
+    }
+  }
+
+  /** Quiet at once, then ask Mixtape whether the phone plays alone or with others. */
+  private fun interrupt(reason: String, transient: Boolean) {
+    if (!playing || silenced) return
+    val id = ++interruption
+    Log.i(TAG, "$reason: quiet, asking about the group")
+    nativeLocalMute(true)
+    silenced = true
+    unsilenceOnGain = transient
+    Thread {
+      val grouped = nativeGrouped()
+      main.post {
+        if (destroyed || id != interruption || !silenced) return@post
+        if (grouped == 0) {
+          Log.i(TAG, "$reason, playing alone: pausing")
+          silenced = false
+          resumeOnGain = transient
+          nativeCommand(1)
+          // The sound comes back on once the pause arrived (see onPlayingChanged).
+        } else {
+          // In a group, or unknown: never stop the others.
+          Log.i(TAG, "$reason, ${if (grouped == 1) "in a group" else "group unknown"}: only this phone is quiet")
+        }
+        player?.refresh()
+      }
+    }.start()
+    player?.refresh()
+  }
+
+  private fun unsilence() {
+    silenced = false
+    unsilenceOnGain = false
+    nativeLocalMute(false)
+    player?.refresh()
+  }
+
+  /** Play pressed on the phone (notification, headphones, car) while the phone was quiet. */
+  private fun onPlayPressed(): Boolean {
+    if (!silenced) return false
+    Log.i(TAG, "play pressed while quiet: sound on again")
+    unsilence()
+    requestFocus()
+    return true
+  }
+
+  private fun requestFocus() {
+    val request = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+      .setAudioAttributes(
+        AudioAttributes.Builder()
+          .setUsage(AudioAttributes.USAGE_MEDIA)
+          .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+          .build()
+      )
+      .setWillPauseWhenDucked(false)
+      .setOnAudioFocusChangeListener(focusListener)
+      .build()
+      .also { focusRequest = it }
+    val result = audioManager().requestAudioFocus(request)
+    Log.i(TAG, "audio focus request: $result")
+  }
+
   private fun onPlayingChanged(playing: Boolean) {
-    val audioManager = getSystemService(AudioManager::class.java)
+    this.playing = playing
     if (playing) {
       resumeOnGain = false
-      val request = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-        .setAudioAttributes(
-          AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-            .build()
-        )
-        .setWillPauseWhenDucked(false)
-        .setOnAudioFocusChangeListener(focusListener)
-        .build()
-        .also { focusRequest = it }
-      val result = audioManager.requestAudioFocus(request)
-      Log.i(TAG, "audio focus request: $result")
-    } else if (!resumeOnGain) {
-      focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+      requestFocus()
+    } else {
+      // Stopped (by anyone): a silence of this phone has no more reason.
+      if (silenced) unsilence()
+      nativeLocalMute(false)
+      if (!resumeOnGain) focusRequest?.let { audioManager().abandonAudioFocusRequest(it) }
     }
   }
 
@@ -138,7 +257,7 @@ class PlaybackService : MediaSessionService() {
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     super.onStartCommand(intent, flags, startId)
     ensureForeground()
-    // Not sticky: without the Activity the Rust side has no Android context (see android.rs).
+    // Not sticky: Android would restart it without a reason to play.
     return START_NOT_STICKY
   }
 
@@ -185,6 +304,7 @@ class PlaybackService : MediaSessionService() {
   override fun onDestroy() {
     Log.i(TAG, "service destroyed")
     destroyed = true
+    try { unregisterReceiver(noisyReceiver) } catch (e: Exception) {}
     focusRequest?.let { getSystemService(AudioManager::class.java).abandonAudioFocusRequest(it) }
     focusRequest = null
     networkCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
@@ -198,9 +318,11 @@ class PlaybackService : MediaSessionService() {
   }
 
   /** Mirrors the core's status; commands go back to the core. */
-  private class CorePlayer(
+  private inner class CorePlayer(
     looper: Looper,
     private val onPlayingChanged: (Boolean) -> Unit,
+    private val onStatus: (JSONObject) -> Unit,
+    private val onPlayPressed: () -> Boolean,
   ) : SimpleBasePlayer(looper) {
     private val handler = Handler(looper)
     private var status = JSONObject()
@@ -217,6 +339,7 @@ class PlaybackService : MediaSessionService() {
             wasPlaying = playing
             onPlayingChanged(playing)
           }
+          onStatus(status)
           invalidateState()
         } catch (e: Exception) {
           Log.w(TAG, "status: $e")
@@ -228,6 +351,13 @@ class PlaybackService : MediaSessionService() {
     init {
       handler.post(poll)
     }
+
+    fun refresh() = invalidateState()
+
+    fun currentItem(): MediaItem = MediaItem.Builder()
+      .setMediaId("mixtape")
+      .setMediaMetadata(MediaMetadata.Builder().setTitle(str("title") ?: "Mixtape").setArtist(str("artist")).build())
+      .build()
 
     fun stopPolling() {
       polling = false
@@ -261,21 +391,36 @@ class PlaybackService : MediaSessionService() {
           Player.COMMAND_GET_TIMELINE,
           Player.COMMAND_SEEK_TO_NEXT,
           Player.COMMAND_SEEK_TO_PREVIOUS,
+          // For the resumption after the process ended: Media3 hands over items and prepares.
+          Player.COMMAND_SET_MEDIA_ITEM,
+          Player.COMMAND_CHANGE_MEDIA_ITEMS,
+          Player.COMMAND_PREPARE,
         )
         .build()
       return State.Builder()
         .setAvailableCommands(commands)
         .setPlaylist(listOf(item))
         .setPlaybackState(Player.STATE_READY)
-        .setPlayWhenReady(playing, Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
+        // Quiet on this phone while the group plays on: shown as paused, play brings the sound back.
+        .setPlayWhenReady(playing && !silenced, Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
         .setContentPositionMs(status.optLong("position_ms", 0))
         .build()
     }
 
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+      if (playWhenReady && onPlayPressed()) return Futures.immediateVoidFuture()
       nativeCommand(if (playWhenReady) 0 else 1)
       return Futures.immediateVoidFuture()
     }
+
+    // The queue lives in Music Assistant; items from Media3 (resumption) change nothing.
+    override fun handleSetMediaItems(
+      mediaItems: MutableList<MediaItem>,
+      startIndex: Int,
+      startPositionMs: Long,
+    ): ListenableFuture<*> = Futures.immediateVoidFuture()
+
+    override fun handlePrepare(): ListenableFuture<*> = Futures.immediateVoidFuture()
 
     override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
       when (seekCommand) {
@@ -292,7 +437,10 @@ class PlaybackService : MediaSessionService() {
     private const val NOTIFICATION_ID = 1001
     private const val CHANNEL_ID = "default_channel_id"
 
-    @JvmStatic external fun nativeStart(filesDir: String, name: String, device: String): Boolean
+    @JvmStatic external fun nativeStart(context: Context, filesDir: String, name: String, device: String): Boolean
+    @JvmStatic external fun nativeSetVolume(percent: Int)
+    @JvmStatic external fun nativeLocalMute(muted: Boolean)
+    @JvmStatic external fun nativeGrouped(): Int
     @JvmStatic external fun nativeStatus(): String
     @JvmStatic external fun nativeCommand(cmd: Int)
     @JvmStatic external fun nativeNetworkChanged()

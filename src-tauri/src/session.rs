@@ -171,6 +171,30 @@ pub fn status_json() -> String {
     .to_string()
 }
 
+/// Whether this phone plays together with other speakers right now: Some(true) in a group,
+/// Some(false) alone, None when Mixtape cannot tell (not signed in, unreachable, unknown player).
+/// Asked when something interrupts the music: alone the music pauses, in a group only the
+/// phone goes quiet.
+pub fn grouped() -> Option<bool> {
+    let session = SESSION.get()?;
+    let sendspin_id = mixtape_core::sendspin_id()?;
+    let (base, token) = session.access_token().ok()?;
+    let answers = ha_ws_within(
+        &base,
+        &token,
+        vec![json!({ "type": "cloudless_mixtape/app/player", "sendspin_id": sendspin_id })],
+        Duration::from_secs(5),
+    )
+    .map_err(|e| log::warn!("group of this phone unknown: {e}"))
+    .ok()?;
+    let answer = answers.first()?;
+    if answer.is_null() {
+        return None;
+    }
+    let members = answer["group_members"].as_array().map_or(0, Vec::len);
+    Some(members > 1)
+}
+
 /// A valid Home Assistant access token for the card's own connection, with the address to
 /// use and when it runs out (Unix seconds). The refresh token never leaves the core.
 pub fn access_json() -> Result<String, Error> {
@@ -567,6 +591,10 @@ fn token_request(base: &str, form: &[(&str, &str)]) -> Result<Value, TokenError>
 
 /// Send commands over Home Assistant's websocket, one after the other, and return their results.
 fn ha_ws(base: &str, token: &str, commands: Vec<Value>) -> Result<Vec<Value>, Error> {
+    ha_ws_within(base, token, commands, Duration::from_secs(20))
+}
+
+fn ha_ws_within(base: &str, token: &str, commands: Vec<Value>, limit: Duration) -> Result<Vec<Value>, Error> {
     let url = format!(
         "{}/api/websocket",
         base.replacen("https://", "wss://", 1).replacen("http://", "ws://", 1)
@@ -617,7 +645,7 @@ fn ha_ws(base: &str, token: &str, commands: Vec<Value>) -> Result<Vec<Value>, Er
             let _ = ws.close(None).await;
             Ok(results)
         };
-        tokio::time::timeout(Duration::from_secs(20), run)
+        tokio::time::timeout(limit, run)
             .await
             .map_err(|_| format!("{base} antwortet nicht"))?
     })

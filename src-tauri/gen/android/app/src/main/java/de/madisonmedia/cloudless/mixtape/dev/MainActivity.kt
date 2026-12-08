@@ -11,6 +11,10 @@ import androidx.core.content.ContextCompat
 class MainActivity : TauriActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
+    // If the service started first (media button), it holds the Android context; Tauri needs
+    // to set it itself in super.onCreate.
+    System.loadLibrary("mixtape_app_lib")
+    nativeAppOpening()
     // Tauri sets the Android context for the Rust side here; the service relies on it.
     super.onCreate(savedInstanceState)
     val wanted = mutableListOf<String>()
@@ -22,5 +26,9 @@ class MainActivity : TauriActivity() {
     }
     if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
     startForegroundService(Intent(this, PlaybackService::class.java))
+  }
+
+  companion object {
+    @JvmStatic external fun nativeAppOpening()
   }
 }

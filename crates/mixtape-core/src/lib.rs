@@ -9,7 +9,7 @@
 //! playing while the core reconnects, trying each configured endpoint in turn.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -17,8 +17,9 @@ use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
 use sendspin::audio::decode::{Decoder, StreamDecoder};
 use sendspin::audio::{
-    AudioBuffer, AudioFormat, CommitRejected, InstallRejected, OutputError, PlaybackControl,
-    PlayerEvent, PlayerOutput, PlayerSession, PlayerStatus, SyncedPlayer, SyncedPlayerConfig,
+    AudioBuffer, AudioFormat, CommitRejected, ControlUpdate, InstallRejected, OutputError,
+    PlaybackControl, PlayerEvent, PlayerOutput, PlayerSession, PlayerStatus, SyncedPlayer,
+    SyncedPlayerConfig,
 };
 use sendspin::protocol::client::{Controller, ProtocolClient};
 use sendspin::protocol::messages::{
@@ -64,6 +65,28 @@ pub enum Command {
     Pause,
     Next,
     Previous,
+    /// The device's own volume changed (hardware keys, another output): tell Music Assistant.
+    SetVolume(u8),
+}
+
+// The volume is the device's own (on Android the media volume), not a software gain on top:
+// Music Assistant's volume commands go to the device ([`Status::volume`]) and the device's
+// changes go back to Music Assistant ([`set_device_volume`]). The software gain stays at 100.
+static DEVICE_VOLUME: AtomicU8 = AtomicU8::new(50);
+/// Mute as Music Assistant asked for it.
+static SERVER_MUTED: AtomicBool = AtomicBool::new(false);
+/// The device's own silence (audio focus, headphones unplugged in a group). Music Assistant
+/// does not hear about it: the rest of the group plays on.
+static LOCAL_MUTED: AtomicBool = AtomicBool::new(false);
+/// Control handles of the audio players that may be sounding (the current one and one that
+/// drains the previous connection's buffer), for muting without the connection.
+static CONTROLS: Mutex<Vec<PlaybackControl>> = Mutex::new(Vec::new());
+
+fn apply_mute() {
+    let muted = SERVER_MUTED.load(Ordering::SeqCst) || LOCAL_MUTED.load(Ordering::SeqCst);
+    for control in CONTROLS.lock().iter() {
+        let _ = control.set_mute(muted);
+    }
 }
 
 /// Snapshot of the core state, serialised for the UI and the media session.
@@ -85,6 +108,11 @@ pub struct Status {
     pub received_mb: f64,
     pub connects: u32,
     pub last_error: Option<String>,
+    /// The volume Music Assistant wants (0-100); the device follows when `volume_seq` moves.
+    pub volume: u8,
+    pub volume_seq: u32,
+    pub muted: bool,
+    pub local_muted: bool,
 }
 
 #[derive(Default)]
@@ -146,6 +174,9 @@ pub fn status() -> Status {
     };
     let inner = core.inner.lock();
     let mut status = inner.status.clone();
+    status.volume = DEVICE_VOLUME.load(Ordering::SeqCst);
+    status.muted = SERVER_MUTED.load(Ordering::SeqCst);
+    status.local_muted = LOCAL_MUTED.load(Ordering::SeqCst);
     if let Some((progress, speed, at)) = inner.progress {
         let elapsed = at.elapsed().as_millis() as i64 * i64::from(speed) / 1000;
         status.position_ms = (progress + elapsed).min(status.duration_ms.max(progress));
@@ -194,6 +225,23 @@ pub fn set_endpoints(endpoints: Vec<Endpoint>) {
         log::info!("{} endpoints set, reconnecting", endpoints.len());
         *core.endpoints.lock() = endpoints;
         core.reconnect.notify_one();
+    }
+}
+
+/// The device's volume (0-100), from the device itself. Reported to Music Assistant now if
+/// connected, otherwise when connecting.
+pub fn set_device_volume(volume: u8) {
+    let volume = volume.min(100);
+    if DEVICE_VOLUME.swap(volume, Ordering::SeqCst) != volume {
+        command(Command::SetVolume(volume));
+    }
+}
+
+/// Silence the device without telling Music Assistant, or end that silence.
+pub fn set_local_mute(muted: bool) {
+    if LOCAL_MUTED.swap(muted, Ordering::SeqCst) != muted {
+        log::info!("local mute {}", if muted { "on" } else { "off" });
+        apply_mute();
     }
 }
 
@@ -282,6 +330,7 @@ struct HoldOutput {
     inner: Arc<PlaybackControl>,
     state: Arc<HoldState>,
     runtime: tokio::runtime::Handle,
+    core: Arc<Mutex<Inner>>,
 }
 
 #[derive(Default)]
@@ -328,10 +377,19 @@ impl PlayerOutput for HoldOutput {
         Ok(())
     }
     fn set_volume(&self, volume: u8) -> Result<(), OutputError> {
-        self.inner.set_volume(volume)
+        // Not a software gain: the device takes the volume over (see `DEVICE_VOLUME`).
+        let volume = volume.min(100);
+        if DEVICE_VOLUME.swap(volume, Ordering::SeqCst) != volume {
+            log::info!("volume {volume} from Music Assistant");
+            let mut core = self.core.lock();
+            core.status.volume_seq = core.status.volume_seq.wrapping_add(1);
+        }
+        Ok(())
     }
     fn set_mute(&self, muted: bool) -> Result<(), OutputError> {
-        self.inner.set_mute(muted)
+        SERVER_MUTED.store(muted, Ordering::SeqCst);
+        let local = LOCAL_MUTED.load(Ordering::SeqCst);
+        self.inner.set_mute(muted || local)
     }
     fn set_static_delay(&self, delay_ms: u16) -> Result<(), OutputError> {
         self.inner.set_static_delay(delay_ms)
@@ -428,8 +486,8 @@ fn builder(config: &Config) -> ProtocolClientBuilder {
             supported_commands: vec!["volume".into(), "mute".into()],
         })
         .initial_player_state(PlayerState {
-            volume: Some(100),
-            muted: Some(false),
+            volume: Some(DEVICE_VOLUME.load(Ordering::SeqCst)),
+            muted: Some(SERVER_MUTED.load(Ordering::SeqCst)),
             static_delay_ms: Some(0),
             required_lead_time_ms: Some(500),
             min_buffer_ms: Some(500),
@@ -500,8 +558,7 @@ async fn connect_and_play(
     });
 
     let result = tokio::select! {
-        r = receive_audio(&mut session, clock, playback, inner) => r,
-        () = forward_commands(commands, &controller) => Ok(()),
+        r = receive_audio(&mut session, clock, playback, inner, commands, &controller) => r,
         () = reconnect.notified() => Err(Box::new(NetworkChanged) as BoxError),
         e = watchdog(inner, &watch_clock) => Err(e),
     };
@@ -575,20 +632,26 @@ fn handle_message(inner: &Arc<Mutex<Inner>>, msg: Message) {
     }
 }
 
-async fn forward_commands(commands: &mut mpsc::UnboundedReceiver<Command>, controller: &Controller) {
-    while let Some(cmd) = commands.recv().await {
-        let result = match cmd {
-            Command::Play => controller.play().await,
-            Command::Pause => controller.pause().await,
-            Command::Next => controller.next().await,
-            Command::Previous => controller.previous().await,
-        };
-        if let Err(e) = result {
-            log::warn!("command {cmd:?} failed: {e}");
+async fn run_command(cmd: Command, session: &PlayerSession<HoldOutput>, controller: &Controller) {
+    let result = match cmd {
+        Command::Play => controller.play().await,
+        Command::Pause => controller.pause().await,
+        Command::Next => controller.next().await,
+        Command::Previous => controller.previous().await,
+        // Through the session: the reporter tells Music Assistant, the output hears it too.
+        Command::SetVolume(volume) => {
+            if let Err(e) = session.update_controls(ControlUpdate {
+                volume: Some(volume),
+                ..ControlUpdate::default()
+            }) {
+                log::warn!("volume {volume} not taken: {e}");
+            }
+            Ok(())
         }
+    };
+    if let Err(e) = result {
+        log::warn!("command {cmd:?} failed: {e}");
     }
-    // The sender lives in the static core and is never dropped.
-    std::future::pending::<()>().await;
 }
 
 /// Install the output for a stream. A new synced player is created for each connection's
@@ -600,6 +663,7 @@ fn install_output(
     clock: &SharedClock,
     playback: &mut Playback,
     fresh: bool,
+    core: &Arc<Mutex<Inner>>,
 ) -> Result<(), BoxError> {
     if let Err(error) = session.release_output() {
         log::warn!("failed to clear the previous audio output: {error}");
@@ -621,6 +685,16 @@ fn install_output(
         }
         let player = SyncedPlayer::new(format.clone(), Arc::clone(clock), SyncedPlayerConfig::new())
             .map_err(|e| format!("audio output: {e}"))?;
+        let control = player.control();
+        let _ = control.set_volume(100);
+        let _ = control.set_mute(SERVER_MUTED.load(Ordering::SeqCst) || LOCAL_MUTED.load(Ordering::SeqCst));
+        {
+            // The current player and at most one draining the previous connection's buffer.
+            let mut controls = CONTROLS.lock();
+            controls.push(control);
+            let excess = controls.len().saturating_sub(2);
+            controls.drain(..excess);
+        }
         playback.player = Some(player);
     }
     let control = playback.player.as_ref().expect("player present").control();
@@ -628,6 +702,7 @@ fn install_output(
         inner: Arc::new(control),
         state: Arc::new(HoldState::default()),
         runtime: tokio::runtime::Handle::current(),
+        core: core.clone(),
     };
     match session.begin_output_install().and_then(|permit| permit.install(output)) {
         Ok(()) | Err(InstallRejected::Closed) => Ok(()),
@@ -640,17 +715,27 @@ async fn receive_audio(
     clock: SharedClock,
     playback: &mut Playback,
     inner: &Arc<Mutex<Inner>>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    controller: &Controller,
 ) -> Result<(), BoxError> {
     let mut decoder: Option<StreamDecoder> = None;
     let mut received: u64 = 0;
     let mut first_stream = true;
-    while let Some(event) = session.recv().await {
+    loop {
+        let event = tokio::select! {
+            event = session.recv() => event,
+            Some(cmd) = commands.recv() => {
+                run_command(cmd, session, controller).await;
+                continue;
+            }
+        };
+        let Some(event) = event else { break };
         match event {
             PlayerEvent::OutputLost(error) => {
                 log::warn!("audio output lost, reopening: {error}");
                 drop(playback.player.take());
                 if let Some(state) = decoder.as_ref() {
-                    install_output(session, state.format(), &clock, playback, true)?;
+                    install_output(session, state.format(), &clock, playback, true, inner)?;
                 }
             }
             PlayerEvent::Start(config) => {
@@ -660,7 +745,7 @@ async fn receive_audio(
                     config.codec, config.sample_rate, config.bit_depth
                 ));
                 let state = StreamDecoder::new(&config).map_err(|e| format!("decoder: {e}"))?;
-                install_output(session, state.format(), &clock, playback, first_stream)?;
+                install_output(session, state.format(), &clock, playback, first_stream, inner)?;
                 if first_stream {
                     let old = status();
                     if playback.draining.is_some() {

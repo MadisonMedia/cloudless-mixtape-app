@@ -1,9 +1,15 @@
 //! JNI entry points for `PlaybackService` (Kotlin). They let the service start and query
 //! the core without a running Activity or WebView.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use jni::JNIEnv;
-use jni::objects::{JClass, JString};
-use jni::sys::{jint, jstring};
+use jni::objects::{JClass, JObject, JString};
+use jni::sys::{jboolean, jint, jstring};
+
+/// Whether the service set the Android context itself, because it started without the app
+/// (media button after the process ended). Tauri sets it again when the app opens.
+static OWN_CONTEXT: AtomicBool = AtomicBool::new(false);
 
 fn init_logging() {
     android_logger::init_once(
@@ -13,23 +19,37 @@ fn init_logging() {
     );
 }
 
-/// `PlaybackService.nativeStart(filesDir: String, name: String, device: String): Boolean`
+/// `PlaybackService.nativeStart(context: Context, filesDir: String, name: String, device: String): Boolean`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackService_nativeStart(
     mut env: JNIEnv,
     _class: JClass,
+    context: JObject,
     files_dir: JString,
     name: JString,
     device: JString,
-) -> jni::sys::jboolean {
+) -> jboolean {
     init_logging();
     let files_dir: String = env.get_string(&files_dir).map(Into::into).unwrap_or_default();
     let name: String = env.get_string(&name).map(Into::into).unwrap_or_default();
     let device: String = env.get_string(&device).map(Into::into).unwrap_or_default();
-    // cpal needs the Android context; Tauri sets it when the Activity is created.
+    // cpal needs the Android context. Tauri sets it when the app opens; started without the
+    // app, the service sets the application context itself (released again in `nativeAppOpening`).
     if std::panic::catch_unwind(ndk_context::android_context).is_err() {
-        log::error!("android context not initialised; start the app before the service");
-        return 0;
+        let Ok(vm) = env.get_java_vm() else {
+            log::error!("no Java VM");
+            return 0;
+        };
+        let Ok(context) = env.new_global_ref(context) else {
+            log::error!("no global reference to the context");
+            return 0;
+        };
+        let raw = context.as_obj().as_raw();
+        // The reference lives as long as the process; ndk-context only keeps the pointer.
+        std::mem::forget(context);
+        unsafe { ndk_context::initialize_android_context(vm.get_java_vm_pointer().cast(), raw.cast()) };
+        OWN_CONTEXT.store(true, Ordering::SeqCst);
+        log::info!("started without the app: own android context");
     }
     let files_dir = std::path::PathBuf::from(files_dir);
     crate::session::init(files_dir.clone(), device);
@@ -78,4 +98,51 @@ pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackServic
     _class: JClass,
 ) {
     mixtape_core::network_changed();
+}
+
+/// `MainActivity.nativeAppOpening()`, before Tauri's own setup: Tauri sets the Android context
+/// once per process and insists on being first. If the service set it, hand it back.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_MainActivity_nativeAppOpening(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if OWN_CONTEXT.swap(false, Ordering::SeqCst) {
+        log::info!("app opens: handing the android context to Tauri");
+        unsafe { ndk_context::release_android_context() };
+    }
+}
+
+/// `PlaybackService.nativeSetVolume(percent: Int)`: the media volume changed on the device.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackService_nativeSetVolume(
+    _env: JNIEnv,
+    _class: JClass,
+    percent: jint,
+) {
+    mixtape_core::set_device_volume(percent.clamp(0, 100) as u8);
+}
+
+/// `PlaybackService.nativeLocalMute(muted: Boolean)`: silence only this phone.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackService_nativeLocalMute(
+    _env: JNIEnv,
+    _class: JClass,
+    muted: jboolean,
+) {
+    mixtape_core::set_local_mute(muted != 0);
+}
+
+/// `PlaybackService.nativeGrouped(): Int`: 1 in a group, 0 alone, -1 unknown. Blocks up to a
+/// few seconds (asks Mixtape); call it off the main thread.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackService_nativeGrouped(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    match crate::session::grouped() {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    }
 }
