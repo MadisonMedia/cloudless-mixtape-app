@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "identifier": "de.madisonmedia.cloudless.mixtape.dev",
   "build": {
+    "beforeBuildCommand": "sh app/build.sh",
     "frontendDist": "../ui"
   },
   "app": {

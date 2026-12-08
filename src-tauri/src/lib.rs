@@ -16,6 +16,14 @@ fn session_status() -> String {
     session::status_json()
 }
 
+/// A fresh Home Assistant access token for the card's websocket connection.
+#[tauri::command]
+async fn ha_access() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(session::access_json)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Open Home Assistant's login page in this WebView.
 #[tauri::command]
 async fn login_start(webview: tauri::Webview, url: String) -> Result<(), String> {
@@ -112,6 +120,7 @@ pub fn run() {
             core_status,
             core_command,
             session_status,
+            ha_access,
             login_start,
             logout
         ])

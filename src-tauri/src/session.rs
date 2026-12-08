@@ -47,6 +47,9 @@ struct HaAuth {
     /// Unix seconds.
     #[serde(default)]
     access_expires: u64,
+    /// The address that answered the last refresh; the access token is used there.
+    #[serde(default)]
+    access_url: Option<String>,
     /// Home Assistant's own internal and external address, from `get_config`.
     #[serde(default)]
     urls: Vec<String>,
@@ -165,6 +168,15 @@ pub fn status_json() -> String {
         "error": session.last_error.lock().clone(),
     })
     .to_string()
+}
+
+/// A valid Home Assistant access token for the card's own connection, with the address to
+/// use and when it runs out (Unix seconds). The refresh token never leaves the core.
+pub fn access_json() -> Result<String, Error> {
+    let session = session()?;
+    let (url, token) = session.access_token()?;
+    let expires = session.stored.lock().ha.as_ref().map(|ha| ha.access_expires).unwrap_or_default();
+    Ok(json!({ "url": url, "access_token": token, "expires": expires }).to_string())
 }
 
 /// Check the address and remember a login. Returns the address of Home Assistant's login page.
@@ -345,6 +357,7 @@ impl Session {
             refresh_token,
             access_token: Some(access_token),
             access_expires: expires,
+            access_url: None,
             urls,
             user,
         });
@@ -357,7 +370,8 @@ impl Session {
         let ha = self.stored.lock().ha.clone().ok_or("Nicht angemeldet")?;
         if let Some(token) = &ha.access_token {
             if ha.access_expires > now() + 60 {
-                return Ok((ha.url.clone(), token.clone()));
+                let base = ha.access_url.clone().unwrap_or_else(|| ha.url.clone());
+                return Ok((base, token.clone()));
             }
         }
         let mut last = String::from("Home Assistant nicht erreichbar");
@@ -379,6 +393,7 @@ impl Session {
                     if let Some(stored) = self.stored.lock().ha.as_mut() {
                         stored.access_token = Some(token.clone());
                         stored.access_expires = expires;
+                        stored.access_url = Some(base.clone());
                     }
                     self.save();
                     return Ok((base, token));

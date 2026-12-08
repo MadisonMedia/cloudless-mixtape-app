@@ -5,3 +5,7 @@
 *.keystore
 *.jks
 local.properties
+
+# Built by app/build.sh
+/ui/app.js
+/ui/cloudless-mixtape-card.js

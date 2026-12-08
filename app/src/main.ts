@@ -1,0 +1,147 @@
+// The app page: the sign-in with Home Assistant, afterwards the Mixtape card as a page of its own.
+
+import type { Connection } from "home-assistant-js-websocket";
+
+import { type Access, type AppHass, connectHass } from "./hass";
+
+declare global {
+  interface Window {
+    __TAURI__?: { core: { invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> } };
+  }
+}
+
+interface SessionStatus {
+  ready: boolean;
+  signed_in?: boolean;
+  ha_url?: string | null;
+  user?: string | null;
+  busy?: string | null;
+  error?: string | null;
+}
+
+/** The card element, as the Mixtape bundle defines it. */
+type Panel = HTMLElement & { hass?: AppHass; narrow?: boolean };
+
+const invoke = window.__TAURI__?.core.invoke;
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+let working = false;
+let connecting = false;
+let connection: Connection | undefined;
+let panel: Panel | undefined;
+
+async function status(): Promise<SessionStatus> {
+  return JSON.parse(await invoke!<string>("session_status"));
+}
+
+async function access(): Promise<Access> {
+  return JSON.parse(await invoke!<string>("ha_access"));
+}
+
+function show(view: "signin" | "card" | "none"): void {
+  $("signin").hidden = view !== "signin";
+  $("card").hidden = view !== "card";
+  document.body.classList.toggle("with-card", view === "card");
+}
+
+async function refresh(): Promise<void> {
+  if (!invoke) {
+    $("error").textContent = "Tauri-Brücke fehlt";
+    return;
+  }
+  let s: SessionStatus;
+  try {
+    s = await status();
+  } catch (err) {
+    $("error").textContent = String(err);
+    return;
+  }
+  if (!s.ready) {
+    $("busy").textContent = "Startet …";
+    return;
+  }
+  $("busy").textContent = s.busy ? `${s.busy} …` : "";
+  if (s.signed_in) {
+    if (!connection && !connecting) void startCard();
+    if (connection) $("error").textContent = "";
+  } else {
+    stopCard();
+    show("signin");
+    const url = $<HTMLInputElement>("url");
+    if (!url.value && s.ha_url) url.value = s.ha_url;
+    $("error").textContent = s.error ?? "";
+  }
+  $<HTMLButtonElement>("go").disabled = working || !!s.busy;
+}
+
+async function startCard(): Promise<void> {
+  connecting = true;
+  $("busy").textContent = "Verbinde mit Home Assistant …";
+  try {
+    connection = await connectHass(access, (hass) => {
+      if (!panel) {
+        panel = document.createElement("cloudless-mixtape-panel") as Panel;
+        panel.narrow = false;
+        $("card").replaceChildren(panel);
+      }
+      panel.hass = hass;
+    });
+    $("busy").textContent = "";
+    $("error").textContent = "";
+    $("retry").hidden = true;
+    show("card");
+  } catch (err) {
+    // Unreachable or refused; the page offers to sign out and tries again by itself.
+    $("busy").textContent = "";
+    $("error").textContent = `Keine Verbindung zu Home Assistant: ${describe(err)}`;
+    $("retry").hidden = false;
+    setTimeout(() => (connecting = false), 10_000);
+    return;
+  }
+  connecting = false;
+}
+
+function stopCard(): void {
+  connection?.close();
+  connection = undefined;
+  panel = undefined;
+  $("card").replaceChildren();
+}
+
+function describe(err: unknown): string {
+  // home-assistant-js-websocket rejects with numeric codes.
+  if (err === 1) return "nicht erreichbar";
+  if (err === 2) return "Anmeldung abgelehnt";
+  return err instanceof Error ? err.message : String(err);
+}
+
+$("go").addEventListener("click", async () => {
+  working = true;
+  $("error").textContent = "";
+  try {
+    await invoke!("login_start", { url: $<HTMLInputElement>("url").value });
+  } catch (err) {
+    $("error").textContent = String(err);
+  } finally {
+    working = false;
+  }
+});
+$("url").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("go").click();
+});
+$("out").addEventListener("click", async () => {
+  working = true;
+  try {
+    stopCard();
+    await invoke!("logout");
+  } catch (err) {
+    $("error").textContent = String(err);
+  } finally {
+    working = false;
+    void refresh();
+  }
+});
+
+show("none");
+setInterval(refresh, 1000);
+void refresh();
