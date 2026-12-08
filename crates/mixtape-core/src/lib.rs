@@ -46,7 +46,8 @@ pub struct Endpoint {
 /// Start parameters.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Endpoints tried in order; the first one that works is used.
+    /// Endpoints tried in order; the first one that works is used. Empty until signed in;
+    /// [`set_endpoints`] replaces them later.
     pub endpoints: Vec<Endpoint>,
     /// Player name shown in Music Assistant.
     pub name: String,
@@ -99,6 +100,7 @@ struct Core {
     inner: Arc<Mutex<Inner>>,
     commands: mpsc::UnboundedSender<Command>,
     reconnect: Arc<tokio::sync::Notify>,
+    endpoints: Arc<Mutex<Vec<Endpoint>>>,
 }
 
 static CORE: OnceLock<Core> = OnceLock::new();
@@ -113,14 +115,17 @@ pub fn start(config: Config) -> bool {
         let thread_inner = inner.clone();
         let reconnect = Arc::new(tokio::sync::Notify::new());
         let thread_reconnect = reconnect.clone();
+        let endpoints = Arc::new(Mutex::new(config.endpoints.clone()));
+        let thread_endpoints = endpoints.clone();
         std::thread::Builder::new()
             .name("mixtape-core".into())
-            .spawn(move || run(config, thread_inner, rx, thread_reconnect))
+            .spawn(move || run(config, thread_inner, rx, thread_reconnect, thread_endpoints))
             .expect("spawn core thread");
         Core {
             inner,
             commands: tx,
             reconnect,
+            endpoints,
         }
     });
     started
@@ -165,6 +170,16 @@ pub fn network_changed() {
     }
 }
 
+/// Replace the endpoints (after signing in, a renewed token or signing out) and reconnect.
+/// An empty list leaves the core idle until endpoints come.
+pub fn set_endpoints(endpoints: Vec<Endpoint>) {
+    if let Some(core) = CORE.get() {
+        log::info!("{} endpoints set, reconnecting", endpoints.len());
+        *core.endpoints.lock() = endpoints;
+        core.reconnect.notify_one();
+    }
+}
+
 /// Queue a command; ignored if the core is not running.
 pub fn command(command: Command) {
     if let Some(core) = CORE.get() {
@@ -177,6 +192,7 @@ fn run(
     inner: Arc<Mutex<Inner>>,
     commands: mpsc::UnboundedReceiver<Command>,
     reconnect: Arc<tokio::sync::Notify>,
+    endpoints: Arc<Mutex<Vec<Endpoint>>>,
 ) {
     // TLS for the wss:// proxy endpoint; ring keeps the Android build free of C++/cmake.
     // (Deprecated only in favour of aws-lc-rs for post-quantum key exchange.)
@@ -188,7 +204,7 @@ fn run(
         .thread_name("mixtape-rt")
         .build()
         .expect("tokio runtime");
-    runtime.block_on(supervise(config, inner, commands, reconnect));
+    runtime.block_on(supervise(config, inner, commands, reconnect, endpoints));
 }
 
 /// Audio output that survives a connection: owned by the supervisor, installed into each
@@ -311,14 +327,11 @@ async fn supervise(
     inner: Arc<Mutex<Inner>>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     reconnect: Arc<tokio::sync::Notify>,
+    endpoints: Arc<Mutex<Vec<Endpoint>>>,
 ) {
     log::info!("core running, data dir {:?}", config.data_dir);
     if let Err(e) = std::fs::create_dir_all(&config.data_dir) {
         log::error!("cannot create data dir {:?}: {e}", config.data_dir);
-    }
-    if config.endpoints.is_empty() {
-        log::error!("no endpoints configured");
-        return;
     }
     let mut playback = Playback {
         player: None,
@@ -326,7 +339,20 @@ async fn supervise(
     };
     let mut index = 0usize;
     loop {
-        let endpoint = config.endpoints[index % config.endpoints.len()].clone();
+        let current = endpoints.lock().clone();
+        if current.is_empty() {
+            // Not signed in (yet): wait for endpoints. Commands meanwhile have nothing to act on.
+            log::info!("no endpoints, waiting");
+            loop {
+                tokio::select! {
+                    () = reconnect.notified() => break,
+                    command = commands.recv() => if command.is_none() { return },
+                }
+            }
+            index = 0;
+            continue;
+        }
+        let endpoint = current[index % current.len()].clone();
         let result =
             connect_and_play(&config, &endpoint, &inner, &mut commands, &mut playback, &reconnect)
                 .await;

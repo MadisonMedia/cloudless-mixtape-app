@@ -13,25 +13,28 @@ fn init_logging() {
     );
 }
 
-/// `PlaybackService.nativeStart(filesDir: String, name: String): Boolean`
+/// `PlaybackService.nativeStart(filesDir: String, name: String, device: String): Boolean`
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackService_nativeStart(
     mut env: JNIEnv,
     _class: JClass,
     files_dir: JString,
     name: JString,
+    device: JString,
 ) -> jni::sys::jboolean {
     init_logging();
     let files_dir: String = env.get_string(&files_dir).map(Into::into).unwrap_or_default();
     let name: String = env.get_string(&name).map(Into::into).unwrap_or_default();
+    let device: String = env.get_string(&device).map(Into::into).unwrap_or_default();
     // cpal needs the Android context; Tauri sets it when the Activity is created.
     if std::panic::catch_unwind(ndk_context::android_context).is_err() {
         log::error!("android context not initialised; start the app before the service");
         return 0;
     }
     let files_dir = std::path::PathBuf::from(files_dir);
+    crate::session::init(files_dir.clone(), device);
     let started = mixtape_core::start(mixtape_core::Config {
-        endpoints: crate::endpoints_from(&files_dir.join("dev.json")),
+        endpoints: crate::session::endpoints(),
         name,
         data_dir: files_dir.join("sendspin"),
         buffer_mb: 64,

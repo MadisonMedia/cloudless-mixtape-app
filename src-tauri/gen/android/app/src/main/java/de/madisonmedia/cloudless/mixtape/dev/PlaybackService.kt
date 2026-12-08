@@ -38,7 +38,7 @@ class PlaybackService : MediaSessionService() {
     super.onCreate()
     System.loadLibrary("mixtape_app_lib")
     val name = "Pixel (Mixtape App)"
-    if (!nativeStart(filesDir.absolutePath, name)) {
+    if (!nativeStart(filesDir.absolutePath, name, Build.MODEL)) {
       Log.e(TAG, "core did not start")
     }
     watchNetwork()
@@ -292,7 +292,7 @@ class PlaybackService : MediaSessionService() {
     private const val NOTIFICATION_ID = 1001
     private const val CHANNEL_ID = "default_channel_id"
 
-    @JvmStatic external fun nativeStart(filesDir: String, name: String): Boolean
+    @JvmStatic external fun nativeStart(filesDir: String, name: String, device: String): Boolean
     @JvmStatic external fun nativeStatus(): String
     @JvmStatic external fun nativeCommand(cmd: Int)
     @JvmStatic external fun nativeNetworkChanged()

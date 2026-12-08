@@ -4,27 +4,67 @@
 #[cfg(target_os = "android")]
 mod android;
 
-/// Default server for the stage 0 prototype.
-pub const DEFAULT_SERVER: &str = "ws://homeassistant.local:8927/sendspin";
+mod session;
 
-/// Endpoints for the prototype: `dev.json` (`{"endpoints":[{"url":…,"token":…}]}`, pushed
-/// to the device, never part of the repo or the APK) or just the LAN default.
-pub fn endpoints_from(path: &std::path::Path) -> Vec<mixtape_core::Endpoint> {
-    #[derive(serde::Deserialize)]
-    struct DevConfig {
-        endpoints: Vec<mixtape_core::Endpoint>,
-    }
-    match std::fs::read_to_string(path).map(|text| serde_json::from_str::<DevConfig>(&text)) {
-        Ok(Ok(config)) if !config.endpoints.is_empty() => {
-            log::info!("{} endpoints from {}", config.endpoints.len(), path.display());
-            config.endpoints
+use std::sync::Mutex;
+
+/// The app page to go back to after Home Assistant's login page.
+static RETURN_URL: Mutex<Option<tauri::Url>> = Mutex::new(None);
+
+#[tauri::command]
+fn session_status() -> String {
+    session::status_json()
+}
+
+/// Open Home Assistant's login page in this WebView.
+#[tauri::command]
+async fn login_start(webview: tauri::Webview, url: String) -> Result<(), String> {
+    let authorize = tauri::async_runtime::spawn_blocking(move || session::begin_login(&url))
+        .await
+        .map_err(|e| e.to_string())??;
+    let target = tauri::Url::parse(&authorize).map_err(|e| e.to_string())?;
+    *RETURN_URL.lock().unwrap() = webview.url().ok();
+    webview.navigate(target).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn logout() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(session::logout)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Back to the app page, which shows how the login went.
+fn return_to_app<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
+    if let Some(url) = RETURN_URL.lock().unwrap().clone() {
+        if let Err(e) = webview.navigate(url) {
+            log::error!("cannot return to the app page: {e}");
         }
-        Ok(Err(e)) => {
-            log::error!("invalid {}: {e}", path.display());
-            vec![mixtape_core::Endpoint { url: DEFAULT_SERVER.into(), token: None }]
-        }
-        _ => vec![mixtape_core::Endpoint { url: DEFAULT_SERVER.into(), token: None }],
     }
+}
+
+/// Catches Home Assistant's redirect after the login before the WebView loads it.
+fn login_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    tauri::plugin::Builder::new("mixtape-login")
+        .on_navigation(|webview, url| match session::catch_redirect(url.as_str()) {
+            None => true,
+            Some(Ok(code)) => {
+                let webview = webview.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = session::finish_login(&code) {
+                        log::warn!("login failed: {e}");
+                    }
+                    return_to_app(&webview);
+                });
+                false
+            }
+            Some(Err(e)) => {
+                session::cancel_login(Some(e));
+                return_to_app(webview);
+                false
+            }
+        })
+        .build()
 }
 
 #[tauri::command]
@@ -48,6 +88,7 @@ fn core_command(command: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(login_plugin())
         .setup(|_app| {
             // On Android the playback service starts the core; on desktop the shell does.
             #[cfg(not(target_os = "android"))]
@@ -56,8 +97,10 @@ pub fn run() {
                     .map(std::path::PathBuf::from)
                     .unwrap_or_default()
                     .join(".local/share/cloudless/mixtape-app/desktop");
+                let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
+                session::init(data_dir.clone(), host.trim().to_string());
                 mixtape_core::start(mixtape_core::Config {
-                    endpoints: endpoints_from(&data_dir.join("dev.json")),
+                    endpoints: session::endpoints(),
                     name: "Mixtape App (Desktop)".into(),
                     data_dir,
                     buffer_mb: 64,
@@ -65,7 +108,13 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![core_status, core_command])
+        .invoke_handler(tauri::generate_handler![
+            core_status,
+            core_command,
+            session_status,
+            login_start,
+            logout
+        ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, event| match event {
