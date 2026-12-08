@@ -67,3 +67,12 @@ pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackServic
     };
     mixtape_core::command(cmd);
 }
+
+/// `PlaybackService.nativeNetworkChanged()`: the default network changed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackService_nativeNetworkChanged(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    mixtape_core::network_changed();
+}

@@ -8,6 +8,8 @@ import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -39,9 +41,43 @@ class PlaybackService : MediaSessionService() {
     if (!nativeStart(filesDir.absolutePath, name)) {
       Log.e(TAG, "core did not start")
     }
+    watchNetwork()
     val p = CorePlayer(Looper.getMainLooper(), ::onPlayingChanged)
     player = p
     session = MediaSession.Builder(this, p).build()
+  }
+
+  // --- Network -----------------------------------------------------------------------------
+  // A connection bound to a network that went away can hang silently; tell the core to
+  // reconnect whenever the default network changes (e.g. Wi-Fi off, mobile data takes over).
+  private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+  private fun watchNetwork() {
+    val cm = getSystemService(ConnectivityManager::class.java)
+    val callback = object : ConnectivityManager.NetworkCallback() {
+      private var current: Network? = null
+      private var initialized = false
+      override fun onAvailable(network: Network) {
+        val previous = current
+        current = network
+        // The first callback reports the network at registration; after that, any new
+        // default network (also after a loss, e.g. mobile data after Wi-Fi) counts.
+        if (initialized && previous != network) {
+          Log.i(TAG, "default network changed")
+          nativeNetworkChanged()
+        }
+        initialized = true
+      }
+      override fun onLost(network: Network) {
+        if (network == current) {
+          Log.i(TAG, "default network lost")
+          current = null
+          nativeNetworkChanged()
+        }
+      }
+    }
+    cm.registerDefaultNetworkCallback(callback)
+    networkCallback = callback
   }
 
   // --- Audio focus -------------------------------------------------------------------------
@@ -151,6 +187,8 @@ class PlaybackService : MediaSessionService() {
     destroyed = true
     focusRequest?.let { getSystemService(AudioManager::class.java).abandonAudioFocusRequest(it) }
     focusRequest = null
+    networkCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
+    networkCallback = null
     player?.stopPolling()
     session?.release()
     player?.release()
@@ -257,5 +295,6 @@ class PlaybackService : MediaSessionService() {
     @JvmStatic external fun nativeStart(filesDir: String, name: String): Boolean
     @JvmStatic external fun nativeStatus(): String
     @JvmStatic external fun nativeCommand(cmd: Int)
+    @JvmStatic external fun nativeNetworkChanged()
   }
 }

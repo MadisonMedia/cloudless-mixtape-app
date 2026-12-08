@@ -98,6 +98,7 @@ struct Inner {
 struct Core {
     inner: Arc<Mutex<Inner>>,
     commands: mpsc::UnboundedSender<Command>,
+    reconnect: Arc<tokio::sync::Notify>,
 }
 
 static CORE: OnceLock<Core> = OnceLock::new();
@@ -110,11 +111,17 @@ pub fn start(config: Config) -> bool {
         let inner = Arc::new(Mutex::new(Inner::default()));
         let (tx, rx) = mpsc::unbounded_channel();
         let thread_inner = inner.clone();
+        let reconnect = Arc::new(tokio::sync::Notify::new());
+        let thread_reconnect = reconnect.clone();
         std::thread::Builder::new()
             .name("mixtape-core".into())
-            .spawn(move || run(config, thread_inner, rx))
+            .spawn(move || run(config, thread_inner, rx, thread_reconnect))
             .expect("spawn core thread");
-        Core { inner, commands: tx }
+        Core {
+            inner,
+            commands: tx,
+            reconnect,
+        }
     });
     started
 }
@@ -149,6 +156,15 @@ pub fn status_json() -> String {
     serde_json::to_string(&status()).unwrap_or_else(|_| "{}".into())
 }
 
+/// The device's default network changed (e.g. Wi-Fi lost, mobile data took over): the
+/// current connection is bound to the old network and may hang silently, so reconnect now.
+pub fn network_changed() {
+    if let Some(core) = CORE.get() {
+        log::info!("network changed, reconnecting");
+        core.reconnect.notify_one();
+    }
+}
+
 /// Queue a command; ignored if the core is not running.
 pub fn command(command: Command) {
     if let Some(core) = CORE.get() {
@@ -156,7 +172,12 @@ pub fn command(command: Command) {
     }
 }
 
-fn run(config: Config, inner: Arc<Mutex<Inner>>, commands: mpsc::UnboundedReceiver<Command>) {
+fn run(
+    config: Config,
+    inner: Arc<Mutex<Inner>>,
+    commands: mpsc::UnboundedReceiver<Command>,
+    reconnect: Arc<tokio::sync::Notify>,
+) {
     // TLS for the wss:// proxy endpoint; ring keeps the Android build free of C++/cmake.
     // (Deprecated only in favour of aws-lc-rs for post-quantum key exchange.)
     #[allow(deprecated)]
@@ -167,14 +188,54 @@ fn run(config: Config, inner: Arc<Mutex<Inner>>, commands: mpsc::UnboundedReceiv
         .thread_name("mixtape-rt")
         .build()
         .expect("tokio runtime");
-    runtime.block_on(supervise(config, inner, commands));
+    runtime.block_on(supervise(config, inner, commands, reconnect));
 }
 
 /// Audio output that survives a connection: owned by the supervisor, installed into each
 /// connection's player session through [`HoldOutput`].
 struct Playback {
     player: Option<SyncedPlayer>,
+    /// The previous connection's player, still playing its buffer until the new player's
+    /// first audio is due (then dropped), so a reconnect has no gap.
+    draining: Option<Draining>,
 }
+
+struct Draining {
+    /// Held only to keep it playing; dropping it stops the old buffer.
+    _player: SyncedPlayer,
+    /// Local time the new connection's first audio plays; set when it arrives.
+    until: Option<Instant>,
+    since: Instant,
+}
+
+impl Playback {
+    /// Drop the draining player once the new audio has taken over (or after a safety limit).
+    fn finish_draining(&mut self) {
+        if let Some(d) = &self.draining {
+            // Hand over exactly when the new audio is due. Music Assistant resumes the stream
+            // where the old connection left off (often 15+ s ahead), so the old buffer has to
+            // bridge that. Only if no new audio arrives at all is it given up after a while.
+            let due = match d.until {
+                Some(t) => Instant::now() >= t,
+                None => d.since.elapsed() > Duration::from_secs(30),
+            };
+            if due {
+                log::info!("handover to the new connection complete");
+                self.draining = None;
+            }
+        }
+    }
+}
+
+/// Error marking a deliberate reconnect after a network change.
+#[derive(Debug)]
+struct NetworkChanged;
+impl std::fmt::Display for NetworkChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("network changed")
+    }
+}
+impl std::error::Error for NetworkChanged {}
 
 /// Forwards to the synced player, but lets buffered audio play out when the connection
 /// drops.
@@ -249,6 +310,7 @@ async fn supervise(
     config: Config,
     inner: Arc<Mutex<Inner>>,
     mut commands: mpsc::UnboundedReceiver<Command>,
+    reconnect: Arc<tokio::sync::Notify>,
 ) {
     log::info!("core running, data dir {:?}", config.data_dir);
     if let Err(e) = std::fs::create_dir_all(&config.data_dir) {
@@ -258,11 +320,16 @@ async fn supervise(
         log::error!("no endpoints configured");
         return;
     }
-    let mut playback = Playback { player: None };
+    let mut playback = Playback {
+        player: None,
+        draining: None,
+    };
     let mut index = 0usize;
     loop {
         let endpoint = config.endpoints[index % config.endpoints.len()].clone();
-        let result = connect_and_play(&config, &endpoint, &inner, &mut commands, &mut playback).await;
+        let result =
+            connect_and_play(&config, &endpoint, &inner, &mut commands, &mut playback, &reconnect)
+                .await;
         {
             let mut i = inner.lock();
             i.status.connected = false;
@@ -274,12 +341,28 @@ async fn supervise(
         }
         match &result {
             Ok(()) => log::info!("connection to {} closed, reconnecting", endpoint.url),
+            Err(e) if e.downcast_ref::<NetworkChanged>().is_some() => {
+                // Start over with the first endpoint (the one that works on any network), at
+                // once: Music Assistant keeps streaming into the dead connection until we are
+                // back, and that audio is lost.
+                log::info!("network changed, reconnecting from the first endpoint");
+                index = 0;
+                continue;
+            }
             Err(e) => {
                 log::warn!("connection to {} failed: {e}", endpoint.url);
                 index += 1;
             }
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Short pause before retrying. A network change cuts it short and starts over with
+        // the first endpoint (right after Wi-Fi is lost, mobile data may not be up yet).
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            () = reconnect.notified() => {
+                log::info!("network changed while reconnecting");
+                index = 0;
+            }
+        }
     }
 }
 
@@ -338,6 +421,7 @@ async fn connect_and_play(
     inner: &Arc<Mutex<Inner>>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     playback: &mut Playback,
+    reconnect: &tokio::sync::Notify,
 ) -> Result<(), BoxError> {
     // Local endpoints fail fast; the remote one may need a moment on mobile data.
     let limit = if endpoint.token.is_some() { 20 } else { 5 };
@@ -359,6 +443,7 @@ async fn connect_and_play(
     drop(conn.artwork);
     drop(conn.visualizer);
     let clock = conn.clock_sync.clone();
+    let watch_clock = conn.clock_sync.clone();
     let controller = conn.controller.clone();
     let mut messages = conn.messages;
     let mut session: PlayerSession<HoldOutput> = conn.player.attach_empty();
@@ -374,11 +459,50 @@ async fn connect_and_play(
     let result = tokio::select! {
         r = receive_audio(&mut session, clock, playback, inner) => r,
         () = forward_commands(commands, &controller) => Ok(()),
+        () = reconnect.notified() => Err(Box::new(NetworkChanged) as BoxError),
+        e = watchdog(inner, &watch_clock) => Err(e),
     };
     message_task.abort();
     // The closing session drops its output; HoldOutput keeps the buffered audio playing.
     session.shutdown().await;
     result
+}
+
+/// sendspin-rs runs a clock-sync burst every 4 s and the clock counts as stale 5 s after
+/// the last answer. Stale on two checks this far apart means about two bursts went
+/// unanswered: the connection is dead even if the socket has not noticed yet.
+const STALE_CHECK: Duration = Duration::from_secs(3);
+
+async fn watchdog(inner: &Arc<Mutex<Inner>>, clock: &SharedClock) -> BoxError {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut n: u64 = 0;
+    let mut synced_once = false;
+    let mut stale_since: Option<Instant> = None;
+    loop {
+        tick.tick().await;
+        n += 1;
+        if n % 5 == 0 {
+            let s = status();
+            log::info!(
+                "status: connected={} playing={} lead={:.1}s via {:?}",
+                s.connected, s.playing, s.lead_s, s.endpoint
+            );
+        }
+        let _ = inner;
+        let stale = clock.lock().is_stale();
+        if !stale {
+            synced_once = true;
+            stale_since = None;
+            continue;
+        }
+        if !synced_once {
+            continue;
+        }
+        let since = *stale_since.get_or_insert_with(Instant::now);
+        if since.elapsed() >= STALE_CHECK {
+            return "clock sync unanswered, connection dead".into();
+        }
+    }
 }
 
 fn handle_message(inner: &Arc<Mutex<Inner>>, msg: Message) {
@@ -442,8 +566,16 @@ fn install_output(
             p.format().sample_rate == format.sample_rate && p.format().channels == format.channels
         });
     if !reusable {
-        // Dropping the old player ends whatever was still buffered from a lost connection.
-        drop(playback.player.take());
+        if let Some(old) = playback.player.take() {
+            if fresh {
+                // Keep the lost connection's buffer playing until the new audio is due.
+                playback.draining = Some(Draining {
+                    _player: old,
+                    until: None,
+                    since: Instant::now(),
+                });
+            }
+        }
         let player = SyncedPlayer::new(format.clone(), Arc::clone(clock), SyncedPlayerConfig::new())
             .map_err(|e| format!("audio output: {e}"))?;
         playback.player = Some(player);
@@ -487,6 +619,10 @@ async fn receive_audio(
                 let state = StreamDecoder::new(&config).map_err(|e| format!("decoder: {e}"))?;
                 install_output(session, state.format(), &clock, playback, first_stream)?;
                 if first_stream {
+                    let old = status();
+                    if playback.draining.is_some() {
+                        log::info!("reconnected with {:.1} s of the old buffer left", old.lead_s);
+                    }
                     // From now on buffer and position refer to this connection's clock.
                     let mut i = inner.lock();
                     i.clock = Some(clock.clone());
@@ -505,6 +641,18 @@ async fn receive_audio(
                     );
                     i.status.received_mb = received as f64 / 1_048_576.0;
                 }
+                if let Some(d) = playback.draining.as_mut() {
+                    if d.until.is_none() {
+                        d.until = clock.lock().server_to_local_instant(work.timestamp());
+                        if let Some(t) = d.until {
+                            log::info!(
+                                "new audio starts in {} ms; old buffer plays until then",
+                                t.saturating_duration_since(Instant::now()).as_millis()
+                            );
+                        }
+                    }
+                }
+                playback.finish_draining();
                 let Some(state) = decoder.as_ref() else {
                     continue;
                 };
@@ -524,6 +672,7 @@ async fn receive_audio(
             PlayerEvent::End => {
                 session.release_output()?;
                 drop(playback.player.take());
+                playback.draining = None;
                 decoder = None;
                 let mut i = inner.lock();
                 i.newest_chunk_ts = None;
