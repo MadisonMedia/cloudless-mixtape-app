@@ -65,6 +65,10 @@ class PlaybackService : MediaSessionService() {
         }
       })
       .build()
+      // Media3 shows the media controls (notification, lock screen) only for sessions added to
+      // the service. That happens by itself when a controller binds; playback started from
+      // Music Assistant never binds anything, so add the session right away.
+      .also { addSession(it) }
   }
 
   // --- Volume ------------------------------------------------------------------------------
@@ -274,7 +278,10 @@ class PlaybackService : MediaSessionService() {
         NotificationChannel(CHANNEL_ID, "Wiedergabe", NotificationManager.IMPORTANCE_LOW)
       )
     }
-    val notification = Notification.Builder(this, CHANNEL_ID)
+    // Media3 starts the service again when it shows the media controls; keep its notification
+    // then instead of putting the placeholder back over it.
+    val shown = manager.activeNotifications.firstOrNull { it.id == NOTIFICATION_ID }?.notification
+    val notification = shown ?: Notification.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("Mixtape Dev")
       .setContentText("Verbunden mit Music Assistant")
@@ -292,9 +299,11 @@ class PlaybackService : MediaSessionService() {
   }
 
   // Stay in the foreground while paused, so the Sendspin connection survives (goal 12).
-  override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
-    super.onUpdateNotification(session, true)
-  }
+  // Media3 1.11 decides here; the flag passed to onUpdateNotification no longer counts.
+  override fun onUpdateNotificationAsync(
+    session: MediaSession,
+    startInForegroundRequired: Boolean,
+  ): ListenableFuture<Void> = super.onUpdateNotificationAsync(session, true)
 
   // Media3 stops the service when the app is swiped away; we keep playing (goal 12).
   override fun onTaskRemoved(rootIntent: Intent?) {
