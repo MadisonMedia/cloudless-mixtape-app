@@ -1,8 +1,7 @@
 // The app page: the sign-in with Home Assistant, afterwards the Mixtape card as a page of its own.
 
-import type { Connection } from "home-assistant-js-websocket";
-
-import { type Access, type AppHass, connectHass } from "./hass";
+import { Cache } from "./cache";
+import { type Access, type AppHass, HassHost, type LocalState } from "./hass";
 
 declare global {
   interface Window {
@@ -30,6 +29,12 @@ interface MixtapeApp {
   ha_url: string;
   sign_out(): Promise<void>;
   control: { entity_id: string; seq: number } | null;
+  /** No connection to Home Assistant: the card shows what the phone keeps. */
+  offline: boolean;
+  /** Changes made without a connection that Mixtape does not have yet. */
+  pending: number;
+  /** Grows when kept data turned out outdated: the card shows the open view anew. */
+  fresh: number;
 }
 
 /** The card element, as the Mixtape bundle defines it. */
@@ -40,10 +45,12 @@ const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getEleme
 
 let working = false;
 let connecting = false;
-let connection: Connection | undefined;
+let host: HassHost | undefined;
 let panel: Panel | undefined;
 let hass: AppHass | undefined;
-let app: MixtapeApp | undefined;
+let app: Omit<MixtapeApp, keyof LocalState> | undefined;
+let local: LocalState = { offline: false, pending: 0, fresh: 0 };
+let account = "";
 
 async function status(): Promise<SessionStatus> {
   return JSON.parse(await invoke!<string>("session_status"));
@@ -78,8 +85,9 @@ async function refresh(): Promise<void> {
   $("busy").textContent = s.busy ? `${s.busy} …` : "";
   if (s.signed_in) {
     updateApp(s);
-    if (!connection && !connecting) void startCard();
-    if (connection) $("error").textContent = "";
+    account = `${s.ha_url ?? ""}|${s.user ?? ""}`;
+    if (!host && !connecting) void startCard();
+    if (host) $("error").textContent = "";
   } else {
     stopCard();
     show("signin");
@@ -94,8 +102,9 @@ async function startCard(): Promise<void> {
   connecting = true;
   $("busy").textContent = "Verbinde mit Home Assistant …";
   try {
-    connection = await connectHass(access, (next) => {
-      hass = next;
+    const next = new HassHost(await Cache.open(account), access, (fresh, state) => {
+      hass = fresh;
+      local = state;
       if (!panel) {
         panel = document.createElement("cloudless-mixtape-panel") as Panel;
         panel.narrow = false;
@@ -103,6 +112,14 @@ async function startCard(): Promise<void> {
       }
       publish();
     });
+    host = next;
+    try {
+      await next.start();
+    } catch (err) {
+      next.stop();
+      host = undefined;
+      throw err;
+    }
     $("busy").textContent = "";
     $("error").textContent = "";
     $("retry").hidden = true;
@@ -137,7 +154,7 @@ function updateApp(s: SessionStatus): void {
 }
 
 function publish(): void {
-  if (panel && hass) panel.hass = { ...hass, mixtape_app: app };
+  if (panel && hass && app) panel.hass = { ...hass, mixtape_app: { ...app, ...local } };
 }
 
 async function signOut(): Promise<void> {
@@ -145,6 +162,8 @@ async function signOut(): Promise<void> {
   try {
     stopCard();
     await invoke!("logout");
+    // Nothing of the account stays on the phone.
+    await Cache.forget();
   } catch (err) {
     $("error").textContent = String(err);
   } finally {
@@ -154,8 +173,8 @@ async function signOut(): Promise<void> {
 }
 
 function stopCard(): void {
-  connection?.close();
-  connection = undefined;
+  host?.stop();
+  host = undefined;
   panel = undefined;
   hass = undefined;
   app = undefined;
