@@ -4,6 +4,7 @@
 #[cfg(target_os = "android")]
 mod android;
 
+mod remote;
 mod session;
 
 use std::sync::Mutex;

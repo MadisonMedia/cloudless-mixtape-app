@@ -195,6 +195,11 @@ pub fn grouped() -> Option<bool> {
     Some(members > 1)
 }
 
+/// The Home Assistant address to use and a valid access token, refreshed when needed.
+pub fn access() -> Result<(String, String), Error> {
+    session()?.access_token()
+}
+
 /// A valid Home Assistant access token for the card's own connection, with the address to
 /// use and when it runs out (Unix seconds). The refresh token never leaves the core.
 pub fn access_json() -> Result<String, Error> {

@@ -61,6 +61,7 @@ pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackServic
     });
     log::info!("core start requested, newly started: {started}");
     mixtape_core::set_active(true);
+    crate::remote::set_active(true);
     1
 }
 
@@ -71,6 +72,32 @@ pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackServic
     _class: JClass,
 ) {
     mixtape_core::set_active(false);
+    crate::remote::set_active(false);
+}
+
+/// `PlaybackService.nativeRemotes(): String`: the other speakers that play, as JSON.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackService_nativeRemotes(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    env.new_string(crate::remote::remotes_json())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+/// `PlaybackService.nativeRemoteCommand(entityId: String, action: String, value: Double)`
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackService_nativeRemoteCommand(
+    mut env: JNIEnv,
+    _class: JClass,
+    entity_id: JString,
+    action: JString,
+    value: jni::sys::jdouble,
+) {
+    let entity_id: String = env.get_string(&entity_id).map(Into::into).unwrap_or_default();
+    let action: String = env.get_string(&action).map(Into::into).unwrap_or_default();
+    crate::remote::command(&entity_id, &action, value);
 }
 
 /// `PlaybackService.nativeStatus(): String` (JSON)

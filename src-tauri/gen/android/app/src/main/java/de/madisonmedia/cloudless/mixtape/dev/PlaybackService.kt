@@ -3,6 +3,7 @@ package de.madisonmedia.cloudless.mixtape.dev
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -17,6 +18,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.net.Uri
+import androidx.core.app.NotificationCompat
+import androidx.media3.common.DeviceInfo
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -25,6 +29,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSession.MediaItemsWithStartPosition
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.MediaStyleNotificationHelper
+import org.json.JSONArray
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import org.json.JSONObject
@@ -48,6 +54,7 @@ class PlaybackService : MediaSessionService() {
     }
     nativeSetVolume(deviceVolume())
     watchNetwork()
+    main.post(remotePoll)
     registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
     // After a pause the service stays in the foreground this long, so the phone stays ready as
     // a speaker (goal 12, default from the concept). Then Media3 lets go and Android may end
@@ -260,6 +267,194 @@ class PlaybackService : MediaSessionService() {
     }
   }
 
+  // --- Other speakers ------------------------------------------------------------------------
+  // Every speaker that plays elsewhere in the house gets media controls of its own (goal 11).
+  // Not through Media3's service notification, which knows only one: each has its own session
+  // and notification; Android builds the buttons from the session.
+  private val remotes = mutableMapOf<String, Remote>()
+
+  private val remotePoll = object : Runnable {
+    override fun run() {
+      if (destroyed) return
+      try {
+        updateRemotes(JSONArray(nativeRemotes()))
+      } catch (e: Exception) {
+        Log.w(TAG, "remotes: $e")
+      }
+      main.postDelayed(this, 1000)
+    }
+  }
+
+  private fun updateRemotes(list: JSONArray) {
+    val now = System.currentTimeMillis()
+    val seen = mutableSetOf<String>()
+    for (i in 0 until list.length()) {
+      val info = list.getJSONObject(i)
+      val id = info.getString("entity_id")
+      seen += id
+      val remote = remotes.getOrPut(id) { Remote(id) }
+      remote.update(info, now)
+    }
+    val gone = remotes.filter { (id, remote) -> id !in seen || remote.pausedTooLong(now) }
+    for ((id, remote) in gone) {
+      remote.release()
+      remotes.remove(id)
+    }
+  }
+
+  private fun openApp(entityId: String?, requestCode: Int): PendingIntent {
+    val intent = Intent(this, MainActivity::class.java)
+      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+    if (entityId != null) intent.putExtra(EXTRA_CONTROL, entityId)
+    return PendingIntent.getActivity(this, requestCode, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+  }
+
+  private inner class Remote(val entityId: String) {
+    private val notificationId = REMOTE_NOTIFICATION_BASE + (entityId.hashCode() and 0xffff)
+    private val player = RemotePlayer(entityId)
+    private val session = MediaSession.Builder(this@PlaybackService, player)
+      .setId("remote:$entityId")
+      .setSessionActivity(openApp(entityId, notificationId))
+      .build()
+    private var pausedSince: Long? = null
+    private var shown = ""
+
+    fun update(info: JSONObject, now: Long) {
+      player.info = info
+      player.refresh()
+      val playing = info.optBoolean("playing")
+      pausedSince = if (playing) null else (pausedSince ?: now)
+      val key = listOf(playing, info.optString("title"), info.optString("speaker"), info.optString("profile")).joinToString("|")
+      if (key != shown) {
+        shown = key
+        post(info, playing)
+      }
+    }
+
+    fun pausedTooLong(now: Long) = pausedSince?.let { now - it > REMOTE_PAUSE_KEEP_MS } ?: false
+
+    private fun post(info: JSONObject, playing: Boolean) {
+      val manager = getSystemService(NotificationManager::class.java)
+      if (manager.getNotificationChannel(REMOTE_CHANNEL_ID) == null) {
+        manager.createNotificationChannel(
+          NotificationChannel(REMOTE_CHANNEL_ID, "Andere Lautsprecher", NotificationManager.IMPORTANCE_LOW)
+        )
+      }
+      val notification = NotificationCompat.Builder(this@PlaybackService, REMOTE_CHANNEL_ID)
+        .setSmallIcon(androidx.media3.session.R.drawable.media3_notification_small_icon)
+        .setContentTitle(info.optString("title").ifEmpty { player.line() })
+        .setContentText(player.artistLine())
+        .setSubText(player.line())
+        .setStyle(MediaStyleNotificationHelper.MediaStyle(session))
+        .setContentIntent(openApp(entityId, notificationId))
+        .setOngoing(playing)
+        .setSilent(true)
+        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+        .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+        .build()
+      manager.notify(notificationId, notification)
+    }
+
+    fun release() {
+      getSystemService(NotificationManager::class.java).cancel(notificationId)
+      session.release()
+      player.release()
+    }
+  }
+
+  /** A speaker elsewhere, as Home Assistant reports it; commands go back through Home Assistant. */
+  private inner class RemotePlayer(private val entityId: String) : SimpleBasePlayer(Looper.getMainLooper()) {
+    var info = JSONObject()
+
+    fun refresh() = invalidateState()
+
+    private fun str(key: String): String? = if (info.isNull(key)) null else info.optString(key).ifEmpty { null }
+
+    /** "Wohnzimmer + Küche · Anna": where it plays, and for whom if not for oneself. */
+    fun line(): String = listOfNotNull(str("speaker"), str("profile")).joinToString(" · ")
+
+    fun artistLine(): String = listOfNotNull(str("artist"), line()).joinToString(" · ")
+
+    override fun getState(): State {
+      val title = str("title") ?: line()
+      val metadata = MediaMetadata.Builder()
+        .setTitle(title)
+        .setArtist(artistLine())
+        .setAlbumTitle(str("album"))
+        .setArtworkUri(str("picture")?.let(Uri::parse))
+        .build()
+      val durationS = info.optDouble("duration", 0.0)
+      val item = MediaItemData.Builder("$entityId|$title")
+        .setMediaItem(MediaItem.Builder().setMediaId("$entityId|$title").setMediaMetadata(metadata).build())
+        .setMediaMetadata(metadata)
+        .setDurationUs(if (durationS > 0) (durationS * 1_000_000).toLong() else androidx.media3.common.C.TIME_UNSET)
+        .build()
+      val playing = info.optBoolean("playing")
+      val commands = Player.Commands.Builder()
+        .addAll(
+          Player.COMMAND_PLAY_PAUSE,
+          Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
+          Player.COMMAND_GET_METADATA,
+          Player.COMMAND_GET_TIMELINE,
+          Player.COMMAND_SEEK_TO_NEXT,
+          Player.COMMAND_SEEK_TO_PREVIOUS,
+          Player.COMMAND_GET_DEVICE_VOLUME,
+          Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS,
+          Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS,
+        )
+        .build()
+      return State.Builder()
+        .setAvailableCommands(commands)
+        .setPlaylist(listOf(item))
+        .setPlaybackState(Player.STATE_READY)
+        .setPlayWhenReady(playing, Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
+        .setContentPositionMs(positionMs(playing))
+        // A speaker in the house: Android offers its volume in the output switcher.
+        .setDeviceInfo(DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE).setMinVolume(0).setMaxVolume(100).build())
+        .setDeviceVolume(Math.round(info.optDouble("volume", 0.0) * 100).toInt())
+        .build()
+    }
+
+    /** Where the song stands now: the reported position, moved on by the time since. */
+    private fun positionMs(playing: Boolean): Long {
+      val position = info.optDouble("position", Double.NaN)
+      if (position.isNaN()) return 0
+      var ms = (position * 1000).toLong()
+      val at = str("position_at")
+      if (playing && at != null) {
+        try {
+          ms += System.currentTimeMillis() - java.time.OffsetDateTime.parse(at).toInstant().toEpochMilli()
+        } catch (e: Exception) {}
+      }
+      val durationMs = (info.optDouble("duration", 0.0) * 1000).toLong()
+      return if (durationMs > 0) ms.coerceIn(0, durationMs) else ms.coerceAtLeast(0)
+    }
+
+    override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+      nativeRemoteCommand(entityId, if (playWhenReady) "play" else "pause", 0.0)
+      return Futures.immediateVoidFuture()
+    }
+
+    override fun handleSeek(mediaItemIndex: Int, positionMs: Long, seekCommand: Int): ListenableFuture<*> {
+      when (seekCommand) {
+        Player.COMMAND_SEEK_TO_NEXT, Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM -> nativeRemoteCommand(entityId, "next", 0.0)
+        Player.COMMAND_SEEK_TO_PREVIOUS, Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM -> nativeRemoteCommand(entityId, "previous", 0.0)
+      }
+      return Futures.immediateVoidFuture()
+    }
+
+    override fun handleSetDeviceVolume(deviceVolume: Int, flags: Int): ListenableFuture<*> {
+      nativeRemoteCommand(entityId, "volume", deviceVolume / 100.0)
+      return Futures.immediateVoidFuture()
+    }
+
+    override fun handleIncreaseDeviceVolume(flags: Int): ListenableFuture<*> =
+      handleSetDeviceVolume((deviceVolume + 5).coerceAtMost(100), flags)
+
+    override fun handleDecreaseDeviceVolume(flags: Int): ListenableFuture<*> =
+      handleSetDeviceVolume((deviceVolume - 5).coerceAtLeast(0), flags)
+  }
+
   override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -317,6 +512,9 @@ class PlaybackService : MediaSessionService() {
     focusRequest = null
     networkCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
     networkCallback = null
+    main.removeCallbacks(remotePoll)
+    remotes.values.forEach { it.release() }
+    remotes.clear()
     player?.stopPolling()
     // Without the service Android cuts the network and freezes the process: the core lets go
     // of its connection and buffer instead of sounding stale audio when the app comes back.
@@ -387,6 +585,7 @@ class PlaybackService : MediaSessionService() {
         .setTitle(title)
         .setArtist(artist)
         .setAlbumTitle(str("album"))
+        .setArtworkUri(str("artwork_url")?.let(Uri::parse))
         .build()
       val durationMs = status.optLong("duration_ms", 0)
       val item = MediaItemData.Builder("$title|$artist")
@@ -453,6 +652,12 @@ class PlaybackService : MediaSessionService() {
     @JvmStatic external fun nativeLocalMute(muted: Boolean)
     @JvmStatic external fun nativeGrouped(): Int
     @JvmStatic external fun nativeStop()
+    @JvmStatic external fun nativeRemotes(): String
+    @JvmStatic external fun nativeRemoteCommand(entityId: String, action: String, value: Double)
+    const val EXTRA_CONTROL = "de.madisonmedia.cloudless.mixtape.CONTROL"
+    private const val REMOTE_CHANNEL_ID = "remote_speakers"
+    private const val REMOTE_NOTIFICATION_BASE = 0x20000
+    private const val REMOTE_PAUSE_KEEP_MS = 10 * 60 * 1000L
     private const val PAUSE_KEEP_MS = 30 * 60 * 1000L
     @JvmStatic external fun nativeStatus(): String
     @JvmStatic external fun nativeCommand(cmd: Int)
