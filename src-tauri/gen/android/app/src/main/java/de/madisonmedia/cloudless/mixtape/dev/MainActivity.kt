@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.util.Log
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
 
@@ -25,7 +26,24 @@ class MainActivity : TauriActivity() {
       ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
     }
     if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
-    startForegroundService(Intent(this, PlaybackService::class.java))
+  }
+
+  // On every opening, not only the first: Android may have ended the service meanwhile (long
+  // pause), while this activity lived on. Starting it again while it runs changes nothing.
+  override fun onResume() {
+    super.onResume()
+    startPlayback(retries = 3)
+  }
+
+  // Right in onResume Android may not count the app as visible yet and refuses; a moment later
+  // it does.
+  private fun startPlayback(retries: Int) {
+    try {
+      startForegroundService(Intent(this, PlaybackService::class.java))
+    } catch (e: Exception) {
+      Log.w("MainActivity", "playback service not started yet: $e")
+      if (retries > 0) window.decorView.postDelayed({ startPlayback(retries - 1) }, 500)
+    }
   }
 
   companion object {

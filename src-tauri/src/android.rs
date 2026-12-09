@@ -60,7 +60,17 @@ pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackServic
         buffer_mb: 64,
     });
     log::info!("core start requested, newly started: {started}");
+    mixtape_core::set_active(true);
     1
+}
+
+/// `PlaybackService.nativeStop()`: the service ends; without it the core must let go.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackService_nativeStop(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    mixtape_core::set_active(false);
 }
 
 /// `PlaybackService.nativeStatus(): String` (JSON)

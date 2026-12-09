@@ -81,6 +81,9 @@ static LOCAL_MUTED: AtomicBool = AtomicBool::new(false);
 /// Control handles of the audio players that may be sounding (the current one and one that
 /// drains the previous connection's buffer), for muting without the connection.
 static CONTROLS: Mutex<Vec<PlaybackControl>> = Mutex::new(Vec::new());
+/// Whether the host wants the core connected. On Android the playback service sets it; without
+/// the service Android cuts the network and freezes the process, so the core lets go then.
+static ACTIVE: AtomicBool = AtomicBool::new(true);
 
 fn apply_mute() {
     let muted = SERVER_MUTED.load(Ordering::SeqCst) || LOCAL_MUTED.load(Ordering::SeqCst);
@@ -234,6 +237,16 @@ pub fn set_device_volume(volume: u8) {
     let volume = volume.min(100);
     if DEVICE_VOLUME.swap(volume, Ordering::SeqCst) != volume {
         command(Command::SetVolume(volume));
+    }
+}
+
+/// Connect and play (true), or let go of the connection and the buffered audio (false).
+pub fn set_active(active: bool) {
+    if ACTIVE.swap(active, Ordering::SeqCst) != active {
+        log::info!("core {}", if active { "active" } else { "inactive: letting go" });
+        if let Some(core) = CORE.get() {
+            core.reconnect.notify_one();
+        }
     }
 }
 
@@ -413,7 +426,29 @@ async fn supervise(
         draining: None,
     };
     let mut index = 0usize;
+    let mut failures = 0u32;
     loop {
+        if !ACTIVE.load(Ordering::SeqCst) {
+            // Nothing may keep sounding from a connection that is gone for good.
+            playback.player = None;
+            playback.draining = None;
+            CONTROLS.lock().clear();
+            {
+                let mut i = inner.lock();
+                i.newest_chunk_ts = None;
+                i.status.playing = false;
+                i.status.codec = None;
+            }
+            loop {
+                tokio::select! {
+                    () = reconnect.notified() => if ACTIVE.load(Ordering::SeqCst) { break },
+                    command = commands.recv() => if command.is_none() { return },
+                }
+            }
+            index = 0;
+            failures = 0;
+            continue;
+        }
         let current = endpoints.lock().clone();
         if current.is_empty() {
             // Not signed in (yet): wait for endpoints. Commands meanwhile have nothing to act on.
@@ -441,7 +476,10 @@ async fn supervise(
             // Keep `newest_chunk_ts` and the clock: the UI shows the remaining buffer.
         }
         match &result {
-            Ok(()) => log::info!("connection to {} closed, reconnecting", endpoint.url),
+            Ok(()) => {
+                failures = 0;
+                log::info!("connection to {} closed, reconnecting", endpoint.url);
+            }
             Err(e) if e.downcast_ref::<NetworkChanged>().is_some() => {
                 // Start over with the first endpoint (the one that works on any network), at
                 // once: Music Assistant keeps streaming into the dead connection until we are
@@ -451,14 +489,19 @@ async fn supervise(
                 continue;
             }
             Err(e) => {
-                log::warn!("connection to {} failed: {e}", endpoint.url);
+                failures = failures.saturating_add(1);
+                if failures <= 3 || failures % 30 == 0 {
+                    log::warn!("connection to {} failed ({failures}x): {e}", endpoint.url);
+                }
                 index += 1;
             }
         }
-        // Short pause before retrying. A network change cuts it short and starts over with
-        // the first endpoint (right after Wi-Fi is lost, mobile data may not be up yet).
+        // Short pause before retrying, longer after many failures in a row (no network). A
+        // network change cuts it short and starts over with the first endpoint (right after
+        // Wi-Fi is lost, mobile data may not be up yet).
+        let pause = Duration::from_secs(u64::from(failures.saturating_sub(5)).clamp(1, 15));
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            () = tokio::time::sleep(pause) => {}
             () = reconnect.notified() => {
                 log::info!("network changed while reconnecting");
                 index = 0;

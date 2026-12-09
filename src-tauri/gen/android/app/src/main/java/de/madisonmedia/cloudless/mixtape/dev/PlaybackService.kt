@@ -49,6 +49,10 @@ class PlaybackService : MediaSessionService() {
     nativeSetVolume(deviceVolume())
     watchNetwork()
     registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
+    // After a pause the service stays in the foreground this long, so the phone stays ready as
+    // a speaker (goal 12, default from the concept). Then Media3 lets go and Android may end
+    // the service; the core disconnects with it (onDestroy).
+    setForegroundServiceTimeoutMs(PAUSE_KEEP_MS)
     val p = CorePlayer(Looper.getMainLooper(), ::onPlayingChanged, ::onStatus, ::onPlayPressed)
     player = p
     session = MediaSession.Builder(this, p)
@@ -278,10 +282,11 @@ class PlaybackService : MediaSessionService() {
         NotificationChannel(CHANNEL_ID, "Wiedergabe", NotificationManager.IMPORTANCE_LOW)
       )
     }
-    // Media3 starts the service again when it shows the media controls; keep its notification
-    // then instead of putting the placeholder back over it.
-    val shown = manager.activeNotifications.firstOrNull { it.id == NOTIFICATION_ID }?.notification
-    val notification = shown ?: Notification.Builder(this, CHANNEL_ID)
+    // Media3 starts the service again whenever it shows or updates the media controls, and the
+    // app on every opening. Already in the foreground, nothing is due: a placeholder would
+    // only cover Media3's notification (no lock screen controls).
+    if (Build.VERSION.SDK_INT >= 29 && foregroundServiceType != 0) return
+    val notification = Notification.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
       .setContentTitle("Mixtape Dev")
       .setContentText("Verbunden mit Music Assistant")
@@ -298,12 +303,6 @@ class PlaybackService : MediaSessionService() {
     }
   }
 
-  // Stay in the foreground while paused, so the Sendspin connection survives (goal 12).
-  // Media3 1.11 decides here; the flag passed to onUpdateNotification no longer counts.
-  override fun onUpdateNotificationAsync(
-    session: MediaSession,
-    startInForegroundRequired: Boolean,
-  ): ListenableFuture<Void> = super.onUpdateNotificationAsync(session, true)
 
   // Media3 stops the service when the app is swiped away; we keep playing (goal 12).
   override fun onTaskRemoved(rootIntent: Intent?) {
@@ -319,6 +318,9 @@ class PlaybackService : MediaSessionService() {
     networkCallback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
     networkCallback = null
     player?.stopPolling()
+    // Without the service Android cuts the network and freezes the process: the core lets go
+    // of its connection and buffer instead of sounding stale audio when the app comes back.
+    nativeStop()
     session?.release()
     player?.release()
     session = null
@@ -450,6 +452,8 @@ class PlaybackService : MediaSessionService() {
     @JvmStatic external fun nativeSetVolume(percent: Int)
     @JvmStatic external fun nativeLocalMute(muted: Boolean)
     @JvmStatic external fun nativeGrouped(): Int
+    @JvmStatic external fun nativeStop()
+    private const val PAUSE_KEEP_MS = 30 * 60 * 1000L
     @JvmStatic external fun nativeStatus(): String
     @JvmStatic external fun nativeCommand(cmd: Int)
     @JvmStatic external fun nativeNetworkChanged()
