@@ -19,6 +19,7 @@ interface SessionStatus {
   error?: string | null;
   device_name?: string;
   sendspin_id?: string | null;
+  control?: { entity_id: string; seq: number } | null;
 }
 
 /** What the card gets beside `hass` inside the app; see `MixtapeApp` in the card. */
@@ -28,6 +29,7 @@ interface MixtapeApp {
   user: string | null;
   ha_url: string;
   sign_out(): Promise<void>;
+  control: { entity_id: string; seq: number } | null;
 }
 
 /** The card element, as the Mixtape bundle defines it. */
@@ -124,8 +126,13 @@ function updateApp(s: SessionStatus): void {
     user: s.user ?? null,
     ha_url: s.ha_url ?? "",
   };
-  if (app && Object.entries(next).every(([key, value]) => app![key as keyof typeof next] === value)) return;
-  app = { ...next, sign_out: signOut };
+  const control = s.control ?? null;
+  const same =
+    app &&
+    Object.entries(next).every(([key, value]) => app![key as keyof typeof next] === value) &&
+    app.control?.seq === control?.seq;
+  if (same) return;
+  app = { ...next, control, sign_out: signOut };
   publish();
 }
 

@@ -26,6 +26,20 @@ class MainActivity : TauriActivity() {
       ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
     }
     if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 1)
+    takeControl(intent)
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    takeControl(intent)
+  }
+
+  /** Opened from the media controls of another speaker: the card controls that one. */
+  private fun takeControl(intent: Intent?) {
+    val entityId = intent?.getStringExtra(PlaybackService.EXTRA_CONTROL) ?: return
+    intent.removeExtra(PlaybackService.EXTRA_CONTROL)
+    nativeControl(entityId)
   }
 
   // On every opening, not only the first: Android may have ended the service meanwhile (long
@@ -48,5 +62,6 @@ class MainActivity : TauriActivity() {
 
   companion object {
     @JvmStatic external fun nativeAppOpening()
+    @JvmStatic external fun nativeControl(entityId: String)
   }
 }

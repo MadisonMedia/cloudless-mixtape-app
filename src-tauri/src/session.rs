@@ -34,6 +34,9 @@ struct Stored {
     ha: Option<HaAuth>,
     #[serde(default)]
     ma: Option<MaAccess>,
+    /// The Home Assistant address of a login that Home Assistant blocked, offered for the new one.
+    #[serde(default)]
+    last_url: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -84,6 +87,16 @@ struct Session {
 }
 
 static SESSION: OnceLock<Session> = OnceLock::new();
+
+/// A speaker tapped in the phone's media controls, with a number that grows each tap.
+static CONTROL: Mutex<Option<(String, u64)>> = Mutex::new(None);
+
+/// The card should control this speaker (tapped in the media controls).
+pub fn request_control(entity_id: String) {
+    let mut control = CONTROL.lock();
+    let seq = control.as_ref().map_or(1, |(_, seq)| seq + 1);
+    *control = Some((entity_id, seq));
+}
 
 fn now() -> u64 {
     SystemTime::now()
@@ -158,13 +171,14 @@ pub fn status_json() -> String {
     json!({
         "ready": true,
         "signed_in": stored.ha.is_some() && stored.ma.is_some(),
-        "ha_url": stored.ha.as_ref().map(|ha| ha.url.clone()),
+        "ha_url": stored.ha.as_ref().map(|ha| ha.url.clone()).or(stored.last_url.clone()),
         "ha_urls": stored.ha.as_ref().map(|ha| ha.urls.clone()),
         "user": stored.ha.as_ref().and_then(|ha| ha.user.clone()),
         "ma_expires_at": stored.ma.as_ref().and_then(|ma| ma.expires_at),
         "endpoints": stored.ma.as_ref().map(|ma| ma.endpoints.clone()),
         "device_name": session.device_name,
         "sendspin_id": mixtape_core::sendspin_id(),
+        "control": CONTROL.lock().as_ref().map(|(entity_id, seq)| json!({ "entity_id": entity_id, "seq": seq })),
         "busy": *session.busy.lock(),
         "error": session.last_error.lock().clone(),
     })
@@ -381,6 +395,7 @@ impl Session {
             }
         }
         let user = answers[1]["name"].as_str().map(str::to_string);
+        self.stored.lock().last_url = None;
         self.stored.lock().ha = Some(HaAuth {
             url: pending.url,
             client_id: pending.client_id,
@@ -428,8 +443,20 @@ impl Session {
                     self.save();
                     return Ok((base, token));
                 }
-                // Home Assistant answered and refused: the person has to sign in again.
-                Err(TokenError::Refused(e)) => return Err(e),
+                // Home Assistant blocked the login (revoked in the profile, user removed): the
+                // person has to sign in again. The music keeps its own Music Assistant access
+                // until then; a new login replaces it.
+                Err(TokenError::Refused(e)) => {
+                    {
+                        let mut stored = self.stored.lock();
+                        if let Some(ha) = stored.ha.take() {
+                            stored.last_url = Some(ha.url);
+                        }
+                    }
+                    self.save();
+                    self.fail(e.clone());
+                    return Err(e);
+                }
                 Err(TokenError::Unreachable(e)) => last = e,
             }
         }
@@ -581,14 +608,14 @@ fn token_request(base: &str, form: &[(&str, &str)]) -> Result<Value, TokenError>
     let body: Value = response.body_mut().read_json().unwrap_or(Value::Null);
     if status.is_success() {
         Ok(body)
+    } else if body["error"] == "invalid_grant" || status.as_u16() == 401 {
+        // Only Home Assistant's own answer counts as blocked; a proxy's 403 or 404 does not.
+        Err(TokenError::Refused(
+            "Home Assistant hat die Anmeldung dieses Handys gesperrt. Bitte melde dich neu an.".into(),
+        ))
     } else if status.is_client_error() {
-        let reason = body["error_description"]
-            .as_str()
-            .or(body["error"].as_str())
-            .unwrap_or("abgelehnt");
-        Err(TokenError::Refused(format!(
-            "Home Assistant hat die Anmeldung abgelehnt ({reason}). Bitte neu anmelden."
-        )))
+        let reason = body["error_description"].as_str().or(body["error"].as_str()).unwrap_or("abgelehnt");
+        Err(TokenError::Unreachable(format!("{base} lehnt ab ({status}: {reason})")))
     } else {
         Err(TokenError::Unreachable(format!("{base} antwortet mit {status}")))
     }

@@ -183,3 +183,15 @@ pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackServic
         None => -1,
     }
 }
+
+/// `MainActivity.nativeControl(entityId: String)`: a speaker was tapped in the media controls.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_MainActivity_nativeControl(
+    mut env: JNIEnv,
+    _class: JClass,
+    entity_id: JString,
+) {
+    if let Ok(entity_id) = env.get_string(&entity_id) {
+        crate::session::request_control(entity_id.into());
+    }
+}
