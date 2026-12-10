@@ -1,14 +1,14 @@
 #!/bin/sh
 # Builds the app page into ui/: the app's own script and the Mixtape card bundle beside it.
-# The Node tools live beside the shared venv, so nothing lands in the synced project folder.
+# The Node tools live in the shared venv two levels up, so nothing lands in the synced project folder.
 # Tauri runs this before every build (beforeBuildCommand).
 set -e
 APP=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(dirname "$APP")
-VENV=${CLOUDLESS_VENV:-$(dirname "$ROOT")/venv}
+VENV=${CLOUDLESS_VENV:-$(dirname "$(dirname "$ROOT")")/venv}
 TOOLS=$VENV/node/mixtape
 DEPS=$VENV/node/mixtape-app
-MIXTAPE=${MIXTAPE_REPO:-$(dirname "$ROOT")/cloudless-mixtape}
+MIXTAPE=${MIXTAPE_REPO:-$(dirname "$ROOT")/integration}
 export PATH=$VENV/bin:$PATH NODE_PATH=$DEPS/node_modules
 
 cd "$APP"
