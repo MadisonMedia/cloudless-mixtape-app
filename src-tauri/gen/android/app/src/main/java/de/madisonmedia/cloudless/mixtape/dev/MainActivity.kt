@@ -5,7 +5,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
-import android.util.Log
 import androidx.activity.enableEdgeToEdge
 import androidx.core.content.ContextCompat
 
@@ -46,6 +45,7 @@ class MainActivity : TauriActivity() {
   // pause), while this activity lived on. Starting it again while it runs changes nothing.
   override fun onResume() {
     super.onResume()
+    PlaybackService.note("app opened")
     startPlayback(retries = 3)
   }
 
@@ -55,7 +55,7 @@ class MainActivity : TauriActivity() {
     try {
       startForegroundService(Intent(this, PlaybackService::class.java))
     } catch (e: Exception) {
-      Log.w("MainActivity", "playback service not started yet: $e")
+      PlaybackService.note("app: playback service not started yet: $e")
       if (retries > 0) window.decorView.postDelayed({ startPlayback(retries - 1) }, 500)
     }
   }

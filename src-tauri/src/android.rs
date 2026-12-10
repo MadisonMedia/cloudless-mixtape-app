@@ -11,13 +11,6 @@ use jni::sys::{jboolean, jint, jstring};
 /// (media button after the process ended). Tauri sets it again when the app opens.
 static OWN_CONTEXT: AtomicBool = AtomicBool::new(false);
 
-fn init_logging() {
-    android_logger::init_once(
-        android_logger::Config::default()
-            .with_max_level(log::LevelFilter::Info)
-            .with_tag("MixtapeCore"),
-    );
-}
 
 /// `PlaybackService.nativeStart(context: Context, filesDir: String, name: String, device: String): Boolean`
 #[unsafe(no_mangle)]
@@ -29,8 +22,8 @@ pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackServic
     name: JString,
     device: JString,
 ) -> jboolean {
-    init_logging();
     let files_dir: String = env.get_string(&files_dir).map(Into::into).unwrap_or_default();
+    crate::applog::init(std::path::PathBuf::from(&files_dir).join("logs"));
     let name: String = env.get_string(&name).map(Into::into).unwrap_or_default();
     let device: String = env.get_string(&device).map(Into::into).unwrap_or_default();
     // cpal needs the Android context. Tauri sets it when the app opens; started without the
@@ -193,5 +186,17 @@ pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_MainActivity_n
 ) {
     if let Ok(entity_id) = env.get_string(&entity_id) {
         crate::session::request_control(entity_id.into());
+    }
+}
+
+/// `PlaybackService.nativeLog(message: String)` and `MainActivity.nativeLog`: into the app's own log.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackService_nativeLog(
+    mut env: JNIEnv,
+    _class: JClass,
+    message: JString,
+) {
+    if let Ok(message) = env.get_string(&message) {
+        crate::applog::note("service", &String::from(message));
     }
 }

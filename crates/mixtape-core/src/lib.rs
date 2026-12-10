@@ -653,6 +653,13 @@ fn handle_message(inner: &Arc<Mutex<Inner>>, msg: Message) {
     match msg {
         Message::ServerState(state) => {
             if let Some(m) = state.metadata {
+                if m.title.is_some() && m.title != i.status.title {
+                    log::info!(
+                        "now: {} – {}",
+                        m.title.as_deref().unwrap_or("?"),
+                        m.artist.as_deref().unwrap_or("?")
+                    );
+                }
                 i.status.title = m.title;
                 i.status.artist = m.artist;
                 i.status.album = m.album;
@@ -668,7 +675,11 @@ fn handle_message(inner: &Arc<Mutex<Inner>>, msg: Message) {
         }
         Message::GroupUpdate(group) => {
             if let Some(state) = group.playback_state {
-                i.status.playing = matches!(state, PlaybackState::Playing);
+                let playing = matches!(state, PlaybackState::Playing);
+                if playing != i.status.playing {
+                    log::info!("Music Assistant: {}", if playing { "playing" } else { "stopped" });
+                }
+                i.status.playing = playing;
             }
         }
         _ => {}
@@ -838,9 +849,11 @@ async fn receive_audio(
                 }
             }
             PlayerEvent::Clear => {
+                log::info!("stream cleared (seek, skip or pause)");
                 inner.lock().newest_chunk_ts = None;
             }
             PlayerEvent::End => {
+                log::info!("stream ended");
                 session.release_output()?;
                 drop(playback.player.take());
                 playback.draining = None;

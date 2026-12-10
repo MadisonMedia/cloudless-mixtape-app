@@ -1,0 +1,138 @@
+//! The app's own long log: everything the core, the playback service and the page note, in
+//! files in the app's private storage (`files/logs`), beside Android's log, which forgets within
+//! hours. Rotates at 25 MB and keeps four files, about a week of daily use.
+//!
+//! Fetch with `adb shell run-as <package> cat files/logs/mixtape.log`.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+
+const MAX_BYTES: u64 = 25 * 1024 * 1024;
+const KEEP: usize = 4;
+
+struct FileLog {
+    dir: PathBuf,
+    file: Option<File>,
+    size: u64,
+}
+
+impl FileLog {
+    fn path(&self, n: usize) -> PathBuf {
+        if n == 0 { self.dir.join("mixtape.log") } else { self.dir.join(format!("mixtape.{n}.log")) }
+    }
+
+    fn open(&mut self) {
+        let path = self.path(0);
+        self.file = OpenOptions::new().create(true).append(true).open(&path).ok();
+        self.size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    }
+
+    fn write(&mut self, line: &str) {
+        if self.file.is_none() {
+            self.open();
+        }
+        if self.size + line.len() as u64 > MAX_BYTES {
+            self.file = None;
+            for n in (0..KEEP - 1).rev() {
+                let _ = std::fs::rename(self.path(n), self.path(n + 1));
+            }
+            self.open();
+        }
+        if let Some(file) = self.file.as_mut() {
+            if file.write_all(line.as_bytes()).is_ok() {
+                self.size += line.len() as u64;
+            }
+        }
+    }
+}
+
+struct AppLogger {
+    #[cfg(target_os = "android")]
+    android: android_logger::AndroidLogger,
+    file: Mutex<FileLog>,
+}
+
+impl log::Log for AppLogger {
+    fn enabled(&self, metadata: &log::Metadata) -> bool {
+        metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        self.android.log(record);
+        let line = format!("{} {} {}: {}\n", timestamp(), record.level(), short(record.target()), record.args());
+        self.file.lock().write(&line);
+    }
+
+    fn flush(&self) {
+        if let Some(file) = self.file.lock().file.as_mut() {
+            let _ = file.flush();
+        }
+    }
+}
+
+static LOGGER: OnceLock<AppLogger> = OnceLock::new();
+
+/// Log to Android's log and into `dir`, once per process.
+pub fn init(dir: PathBuf) {
+    let _ = std::fs::create_dir_all(&dir);
+    let logger = LOGGER.get_or_init(|| AppLogger {
+        #[cfg(target_os = "android")]
+        android: android_logger::AndroidLogger::new(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("MixtapeCore"),
+        ),
+        file: Mutex::new(FileLog { dir, file: None, size: 0 }),
+    });
+    if log::set_logger(logger).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+        log::info!("log started (app {})", env!("CARGO_PKG_VERSION"));
+    }
+}
+
+/// A line from the service or the page, into the same log.
+pub fn note(source: &str, message: &str) {
+    log::info!(target: source, "{message}");
+}
+
+/// The module path without the crate prefixes: `core`, `remote`, `session`, `service` …
+fn short(target: &str) -> &str {
+    target
+        .rsplit("::")
+        .next()
+        .map(|last| if last == "mixtape_core" { "core" } else { last })
+        .unwrap_or(target)
+}
+
+/// UTC with milliseconds, like 2026-12-10T07:12:03.123Z.
+fn timestamp() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = now.as_secs() as i64;
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60,
+        now.subsec_millis()
+    )
+}

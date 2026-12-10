@@ -50,7 +50,7 @@ class PlaybackService : MediaSessionService() {
     val name = "Pixel (Mixtape App)"
     // Also without the app: a media button can start the service after the process ended.
     if (!nativeStart(applicationContext, filesDir.absolutePath, name, Build.MODEL)) {
-      Log.e(TAG, "core did not start")
+      note("error: " + "core did not start")
     }
     nativeSetVolume(deviceVolume())
     watchNetwork()
@@ -71,7 +71,7 @@ class PlaybackService : MediaSessionService() {
           controller: MediaSession.ControllerInfo,
           isForPlayback: Boolean,
         ): ListenableFuture<MediaItemsWithStartPosition> {
-          Log.i(TAG, "playback resumption (for playback: $isForPlayback)")
+          note("playback resumption (for playback: $isForPlayback)")
           return Futures.immediateFuture(MediaItemsWithStartPosition(listOf(p.currentItem()), 0, 0))
         }
       })
@@ -103,7 +103,7 @@ class PlaybackService : MediaSessionService() {
       val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
       val index = Math.round(status.optInt("volume", 0) * max / 100f)
       if (index != am.getStreamVolume(AudioManager.STREAM_MUSIC)) {
-        Log.i(TAG, "volume from Music Assistant: index $index of $max")
+        note("volume from Music Assistant: index $index of $max")
         am.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0)
       }
       reportedVolume = deviceVolume()
@@ -133,14 +133,14 @@ class PlaybackService : MediaSessionService() {
         // The first callback reports the network at registration; after that, any new
         // default network (also after a loss, e.g. mobile data after Wi-Fi) counts.
         if (initialized && previous != network) {
-          Log.i(TAG, "default network changed")
+          note("default network changed")
           nativeNetworkChanged()
         }
         initialized = true
       }
       override fun onLost(network: Network) {
         if (network == current) {
-          Log.i(TAG, "default network lost")
+          note("default network lost")
           current = null
           nativeNetworkChanged()
         }
@@ -169,17 +169,18 @@ class PlaybackService : MediaSessionService() {
 
   private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
     if (destroyed) return@OnAudioFocusChangeListener
+    note("audio focus change $change")
     when (change) {
       AudioManager.AUDIOFOCUS_LOSS -> interrupt("audio focus lost", transient = false)
       AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> interrupt("audio focus lost for a moment", transient = true)
       AudioManager.AUDIOFOCUS_GAIN -> {
         if (resumeOnGain) {
-          Log.i(TAG, "audio focus back, playing again")
+          note("audio focus back, playing again")
           resumeOnGain = false
           nativeCommand(0)
         }
         if (silenced && unsilenceOnGain) {
-          Log.i(TAG, "audio focus back, sound on again")
+          note("audio focus back, sound on again")
           unsilence()
         }
       }
@@ -188,6 +189,7 @@ class PlaybackService : MediaSessionService() {
 
   private val noisyReceiver = object : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+      note("audio becoming noisy (playing $playing, quiet $silenced)")
       if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY && playing && !silenced) {
         interrupt("headphones gone", transient = false)
       }
@@ -198,7 +200,7 @@ class PlaybackService : MediaSessionService() {
   private fun interrupt(reason: String, transient: Boolean) {
     if (!playing || silenced) return
     val id = ++interruption
-    Log.i(TAG, "$reason: quiet, asking about the group")
+    note("$reason: quiet, asking about the group")
     nativeLocalMute(true)
     silenced = true
     unsilenceOnGain = transient
@@ -207,14 +209,14 @@ class PlaybackService : MediaSessionService() {
       main.post {
         if (destroyed || id != interruption || !silenced) return@post
         if (grouped == 0) {
-          Log.i(TAG, "$reason, playing alone: pausing")
+          note("$reason, playing alone: pausing")
           silenced = false
           resumeOnGain = transient
           nativeCommand(1)
           // The sound comes back on once the pause arrived (see onPlayingChanged).
         } else {
           // In a group, or unknown: never stop the others.
-          Log.i(TAG, "$reason, ${if (grouped == 1) "in a group" else "group unknown"}: only this phone is quiet")
+          note("$reason, ${if (grouped == 1) "in a group" else "group unknown"}: only this phone is quiet")
         }
         player?.refresh()
       }
@@ -232,7 +234,7 @@ class PlaybackService : MediaSessionService() {
   /** Play pressed on the phone (notification, headphones, car) while the phone was quiet. */
   private fun onPlayPressed(): Boolean {
     if (!silenced) return false
-    Log.i(TAG, "play pressed while quiet: sound on again")
+    note("play pressed while quiet: sound on again")
     unsilence()
     requestFocus()
     return true
@@ -251,10 +253,11 @@ class PlaybackService : MediaSessionService() {
       .build()
       .also { focusRequest = it }
     val result = audioManager().requestAudioFocus(request)
-    Log.i(TAG, "audio focus request: $result")
+    note("audio focus request: $result")
   }
 
   private fun onPlayingChanged(playing: Boolean) {
+    note(if (playing) "playing" else "not playing")
     this.playing = playing
     if (playing) {
       resumeOnGain = false
@@ -279,7 +282,7 @@ class PlaybackService : MediaSessionService() {
       try {
         updateRemotes(JSONArray(nativeRemotes()))
       } catch (e: Exception) {
-        Log.w(TAG, "remotes: $e")
+        note("warning: " + "remotes: $e")
       }
       main.postDelayed(this, 1000)
     }
@@ -494,18 +497,18 @@ class PlaybackService : MediaSessionService() {
         startForeground(NOTIFICATION_ID, notification)
       }
     } catch (e: Exception) {
-      Log.e(TAG, "startForeground failed: $e")
+      note("error: " + "startForeground failed: $e")
     }
   }
 
 
   // Media3 stops the service when the app is swiped away; we keep playing (goal 12).
   override fun onTaskRemoved(rootIntent: Intent?) {
-    Log.i(TAG, "task removed, service keeps running")
+    note("task removed, service keeps running")
   }
 
   override fun onDestroy() {
-    Log.i(TAG, "service destroyed")
+    note("service destroyed")
     destroyed = true
     try { unregisterReceiver(noisyReceiver) } catch (e: Exception) {}
     focusRequest?.let { getSystemService(AudioManager::class.java).abandonAudioFocusRequest(it) }
@@ -551,7 +554,7 @@ class PlaybackService : MediaSessionService() {
           onStatus(status)
           invalidateState()
         } catch (e: Exception) {
-          Log.w(TAG, "status: $e")
+          note("warning: " + "status: $e")
         }
         handler.postDelayed(this, 500)
       }
@@ -652,6 +655,13 @@ class PlaybackService : MediaSessionService() {
     @JvmStatic external fun nativeLocalMute(muted: Boolean)
     @JvmStatic external fun nativeGrouped(): Int
     @JvmStatic external fun nativeStop()
+    @JvmStatic external fun nativeLog(message: String)
+
+    /** Into Android's log and the app's own long log (see applog.rs). */
+    fun note(message: String) {
+      Log.i(TAG, message)
+      try { nativeLog(message) } catch (e: UnsatisfiedLinkError) {}
+    }
     @JvmStatic external fun nativeRemotes(): String
     @JvmStatic external fun nativeRemoteCommand(entityId: String, action: String, value: Double)
     const val EXTRA_CONTROL = "de.madisonmedia.cloudless.mixtape.CONTROL"

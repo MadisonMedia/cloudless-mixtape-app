@@ -52,6 +52,11 @@ let app: Omit<MixtapeApp, keyof LocalState> | undefined;
 let local: LocalState = { offline: false, pending: 0, fresh: 0 };
 let account = "";
 
+/** Into the app's own long log. */
+export function note(message: string): void {
+  void invoke?.("app_log", { message }).catch(() => undefined);
+}
+
 async function status(): Promise<SessionStatus> {
   return JSON.parse(await invoke!<string>("session_status"));
 }
@@ -104,6 +109,8 @@ async function startCard(): Promise<void> {
   try {
     const next = new HassHost(await Cache.open(account), access, (fresh, state) => {
       hass = fresh;
+      if (state.offline !== local.offline) note(state.offline ? "offline: showing kept data" : "online");
+      if (state.pending !== local.pending) note(`${state.pending} changes waiting`);
       local = state;
       if (!panel) {
         panel = document.createElement("cloudless-mixtape-panel") as Panel;
@@ -128,6 +135,7 @@ async function startCard(): Promise<void> {
     // Unreachable or refused; the page offers to sign out and tries again by itself.
     $("busy").textContent = "";
     $("error").textContent = `Keine Verbindung zu Home Assistant: ${describe(err)}`;
+    note(`no connection to Home Assistant and nothing kept: ${describe(err)}`);
     $("retry").hidden = false;
     setTimeout(() => (connecting = false), 10_000);
     return;

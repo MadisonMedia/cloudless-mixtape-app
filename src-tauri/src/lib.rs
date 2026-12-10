@@ -4,6 +4,7 @@
 #[cfg(target_os = "android")]
 mod android;
 
+pub mod applog;
 mod remote;
 mod session;
 
@@ -76,6 +77,12 @@ fn login_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
+/// A line from the page into the app's own log.
+#[tauri::command]
+fn app_log(message: String) {
+    applog::note("page", &message);
+}
+
 #[tauri::command]
 fn core_status() -> String {
     mixtape_core::status_json()
@@ -120,6 +127,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             core_status,
             core_command,
+            app_log,
             session_status,
             ha_access,
             login_start,
