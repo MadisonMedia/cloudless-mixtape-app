@@ -550,6 +550,20 @@ fn candidates(ha: &HaAuth) -> Vec<String> {
     list
 }
 
+/// A plain GET, e.g. for the card Home Assistant serves; at most `limit` bytes.
+pub fn http_get(url: &str, limit: u64) -> Result<Vec<u8>, Error> {
+    let mut response = agent().get(url).call().map_err(|e| format!("{url}: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("{url}: {}", response.status()));
+    }
+    response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|e| format!("{url}: {e}"))
+}
+
 #[allow(deprecated)] // ring has no post-quantum key exchange; aws-lc-rs would need C++ and cmake
 fn agent() -> ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();

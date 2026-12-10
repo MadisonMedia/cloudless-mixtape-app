@@ -57,6 +57,39 @@ export function note(message: string): void {
   void invoke?.("app_log", { message }).catch(() => undefined);
 }
 
+/**
+ * The card, as Home Assistant serves it: the copy kept on the phone at once, through the app's
+ * own address scheme, or the one that came with the app before the first copy. A newer one is
+ * fetched in the background; the card notices it and offers to reload.
+ */
+let cardLoading: Promise<void> | undefined;
+
+function loadCard(): Promise<void> {
+  cardLoading ??= (async () => {
+    let version: string | null = null;
+    try {
+      version = await invoke!<string | null>("card_version");
+    } catch {
+      // The one in the app then.
+    }
+    const origin = navigator.userAgent.includes("Android") ? "http://mixtape.localhost" : "mixtape://localhost";
+    const bundled: string = "./cloudless-mixtape-card.js?v=app";
+    const kept = version ? `${origin}/card.js?v=${version}` : null;
+    try {
+      await import(kept ?? bundled);
+      note(`card ${version ?? "from the app"} loaded`);
+    } catch (err) {
+      note(`kept card ${version} failed (${err}), the one in the app instead`);
+      await import(bundled);
+    }
+    void invoke!<string>("card_refresh").then(
+      (answer) => note(`card from Home Assistant: ${answer}`),
+      (err) => note(`card from Home Assistant not fetched: ${err}`),
+    );
+  })();
+  return cardLoading;
+}
+
 async function status(): Promise<SessionStatus> {
   return JSON.parse(await invoke!<string>("session_status"));
 }
@@ -107,6 +140,7 @@ async function startCard(): Promise<void> {
   connecting = true;
   $("busy").textContent = "Verbinde mit Home Assistant …";
   try {
+    await loadCard();
     const next = new HassHost(await Cache.open(account), access, (fresh, state) => {
       hass = fresh;
       if (state.offline !== local.offline) note(state.offline ? "offline: showing kept data" : "online");

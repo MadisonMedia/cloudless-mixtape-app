@@ -2550,6 +2550,7 @@ dependencies = [
  "mixtape-core",
  "ndk-context",
  "parking_lot",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

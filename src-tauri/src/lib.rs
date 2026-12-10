@@ -5,6 +5,7 @@
 mod android;
 
 pub mod applog;
+mod card;
 mod remote;
 mod session;
 
@@ -77,6 +78,21 @@ fn login_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
+/// The version of the card kept on the phone (null: the one in the app).
+#[tauri::command]
+fn card_version() -> Option<String> {
+    card::version()
+}
+
+/// Ask Home Assistant for its card and keep it if it is newer.
+#[tauri::command]
+async fn card_refresh() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(card::refresh)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(|v| v.to_string())
+}
+
 /// A line from the page into the app's own log.
 #[tauri::command]
 fn app_log(message: String) {
@@ -105,7 +121,15 @@ fn core_command(command: String) -> Result<(), String> {
 pub fn run() {
     tauri::Builder::default()
         .plugin(login_plugin())
+        .register_uri_scheme_protocol("mixtape", |_ctx, request| card::serve(&request))
         .setup(|_app| {
+            {
+                use tauri::Manager;
+                match _app.path().app_data_dir() {
+                    Ok(dir) => card::set_dir(dir.join("card")),
+                    Err(e) => log::error!("no place for the card: {e}"),
+                }
+            }
             // On Android the playback service starts the core; on desktop the shell does.
             #[cfg(not(target_os = "android"))]
             {
@@ -128,6 +152,8 @@ pub fn run() {
             core_status,
             core_command,
             app_log,
+            card_version,
+            card_refresh,
             session_status,
             ha_access,
             login_start,

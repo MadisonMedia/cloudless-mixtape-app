@@ -242,7 +242,7 @@ const RETRY_MS = 10_000;
  */
 export class HassHost {
   readonly connection = new AppConnection(this);
-  local: LocalState = { offline: true, pending: 0, fresh: 0 };
+  local: LocalState = { offline: false, pending: 0, fresh: 0 };
 
   private real?: Connection;
   private states: HassEntities = {};
