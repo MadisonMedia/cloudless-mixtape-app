@@ -168,6 +168,8 @@ pub fn status_json() -> String {
         return json!({ "ready": false }).to_string();
     };
     let stored = session.stored.lock().clone();
+    let core = mixtape_core::status();
+    let stored_minutes = core.local.then_some(core.stored_minutes);
     json!({
         "ready": true,
         "signed_in": stored.ha.is_some() && stored.ma.is_some(),
@@ -178,6 +180,8 @@ pub fn status_json() -> String {
         "endpoints": stored.ma.as_ref().map(|ma| ma.endpoints.clone()),
         "device_name": session.device_name,
         "sendspin_id": mixtape_core::sendspin_id(),
+        "buffer_minutes": mixtape_core::buffer_minutes(),
+        "stored_minutes": stored_minutes,
         "control": CONTROL.lock().as_ref().map(|(entity_id, seq)| json!({ "entity_id": entity_id, "seq": seq })),
         "busy": *session.busy.lock(),
         "error": session.last_error.lock().clone(),

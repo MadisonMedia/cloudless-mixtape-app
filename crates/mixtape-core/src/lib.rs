@@ -31,6 +31,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+mod local;
+pub use local::{DEFAULT_BUFFER_MINUTES, buffer_minutes, set_buffer_minutes};
+
 type SharedClock = Arc<Mutex<ClockSync>>;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -116,6 +119,13 @@ pub struct Status {
     pub volume_seq: u32,
     pub muted: bool,
     pub local_muted: bool,
+    /// The app plays the queue itself from its Vorrat (alone, Mixtape fork).
+    pub local: bool,
+    /// Tracks in the Vorrat and their length in minutes.
+    pub stored_tracks: usize,
+    pub stored_minutes: f64,
+    /// The buffer setting in minutes.
+    pub buffer_minutes: u32,
 }
 
 #[derive(Default)]
@@ -190,8 +200,31 @@ pub fn status() -> Status {
             status.lead_s = ((newest - now) as f64 / 1e6).max(0.0);
         }
     }
+    drop(inner);
+    status.buffer_minutes = local::buffer_minutes();
+    if let Some(l) = local::status() {
+        status.local = true;
+        status.playing = l.playing;
+        status.position_ms = l.position_ms;
+        status.duration_ms = l.duration_ms;
+        status.stored_tracks = l.stored;
+        status.stored_minutes = l.stored_minutes;
+        // Music Assistant's metadata follows the reports; without the server it is stale
+        if !l.connected || status.title.is_none() {
+            status.title = l.title;
+            status.artist = l.artist;
+            status.album = l.album;
+            status.artwork_url = None;
+        }
+    }
     status
 }
+
+/// Whether the Sendspin connection is up.
+fn status_connected() -> bool {
+    CORE.get().is_some_and(|core| core.inner.lock().status.connected)
+}
+
 
 /// The id Music Assistant knows this player by: the public half of the key sendspin-rs keeps
 /// in the data directory, URL-safe base64. None until the core connected once and made the key.
@@ -218,6 +251,7 @@ pub fn network_changed() {
     if let Some(core) = CORE.get() {
         log::info!("network changed, reconnecting");
         core.reconnect.notify_one();
+        local::network_changed();
     }
 }
 
@@ -244,6 +278,9 @@ pub fn set_device_volume(volume: u8) {
 pub fn set_active(active: bool) {
     if ACTIVE.swap(active, Ordering::SeqCst) != active {
         log::info!("core {}", if active { "active" } else { "inactive: letting go" });
+        if !active {
+            local::release();
+        }
         if let Some(core) = CORE.get() {
             core.reconnect.notify_one();
         }
@@ -260,6 +297,9 @@ pub fn set_local_mute(muted: bool) {
 
 /// Queue a command; ignored if the core is not running.
 pub fn command(command: Command) {
+    if local::command(command) {
+        return;
+    }
     if let Some(core) = CORE.get() {
         let _ = core.commands.send(command);
     }
@@ -282,6 +322,7 @@ fn run(
         .thread_name("mixtape-rt")
         .build()
         .expect("tokio runtime");
+    local::start(config.data_dir.clone(), endpoints.clone(), runtime.handle());
     runtime.block_on(supervise(config, inner, commands, reconnect, endpoints));
 }
 
@@ -475,6 +516,10 @@ async fn supervise(
             }
             // Keep `newest_chunk_ts` and the clock: the UI shows the remaining buffer.
         }
+        if result.is_err() {
+            // the control connection most likely hangs on the same dead network
+            local::network_changed();
+        }
         match &result {
             Ok(()) => {
                 failures = 0;
@@ -545,7 +590,12 @@ async fn open(config: &Config, endpoint: &Endpoint) -> Result<ProtocolClient, Bo
         return Ok(builder(config).connect(endpoint.url.as_str()).await?);
     };
     let (mut ws, _) = tokio_tungstenite::connect_async(endpoint.url.as_str()).await?;
-    let auth = serde_json::json!({ "type": "auth", "token": token });
+    // The client id binds the token to this player, for the Mixtape fork's song route and
+    // control connection. Unknown before the very first connection made the key.
+    let mut auth = serde_json::json!({ "type": "auth", "token": token });
+    if let Some(id) = sendspin_id() {
+        auth["client_id"] = id.into();
+    }
     ws.send(WsMessage::Text(auth.to_string().into())).await?;
     let reply = tokio::time::timeout(Duration::from_secs(10), ws.next())
         .await
@@ -606,6 +656,7 @@ async fn connect_and_play(
         e = watchdog(inner, &watch_clock) => Err(e),
     };
     message_task.abort();
+    local::stream_ended();
     // The closing session drops its output; HoldOutput keeps the buffered audio playing.
     session.shutdown().await;
     result
@@ -794,6 +845,7 @@ async fn receive_audio(
             }
             PlayerEvent::Start(config) => {
                 log::info!("stream start: {config:?}");
+                local::stream_started();
                 inner.lock().status.codec = Some(format!(
                     "{} {} Hz {} bit",
                     config.codec, config.sample_rate, config.bit_depth
@@ -854,6 +906,7 @@ async fn receive_audio(
             }
             PlayerEvent::End => {
                 log::info!("stream ended");
+                local::stream_ended();
                 session.release_output()?;
                 drop(playback.player.take());
                 playback.draining = None;

@@ -117,6 +117,12 @@ fn core_command(command: String) -> Result<(), String> {
     Ok(())
 }
 
+/// The Puffer setting from the card, in minutes.
+#[tauri::command]
+fn buffer_set(minutes: u32) {
+    mixtape_core::set_buffer_minutes(minutes);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -151,6 +157,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             core_status,
             core_command,
+            buffer_set,
             app_log,
             card_version,
             card_refresh,

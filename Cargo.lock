@@ -2568,16 +2568,21 @@ name = "mixtape-core"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "cpal",
  "curve25519-dalek 4.1.3",
+ "env_logger",
  "futures-util",
  "log",
+ "opus-rs",
  "parking_lot",
  "rustls",
  "sendspin",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

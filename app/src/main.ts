@@ -19,6 +19,8 @@ interface SessionStatus {
   device_name?: string;
   sendspin_id?: string | null;
   control?: { entity_id: string; seq: number } | null;
+  buffer_minutes?: number;
+  stored_minutes?: number | null;
 }
 
 /** What the card gets beside `hass` inside the app; see `MixtapeApp` in the card. */
@@ -35,6 +37,11 @@ interface MixtapeApp {
   pending: number;
   /** Grows when kept data turned out outdated: the card shows the open view anew. */
   fresh: number;
+  /** The Puffer: minutes of music kept ahead when the phone plays alone. */
+  buffer_minutes?: number;
+  /** Minutes in the Vorrat while the phone plays alone. */
+  stored_minutes?: number;
+  set_buffer_minutes(minutes: number): Promise<void>;
 }
 
 /** The card element, as the Mixtape bundle defines it. */
@@ -184,6 +191,9 @@ function updateApp(s: SessionStatus): void {
     device_name: s.device_name ?? "",
     user: s.user ?? null,
     ha_url: s.ha_url ?? "",
+    buffer_minutes: s.buffer_minutes,
+    // whole minutes, so the card is not redrawn for every second fetched
+    stored_minutes: s.stored_minutes ? Math.round(s.stored_minutes) : undefined,
   };
   const control = s.control ?? null;
   const same =
@@ -191,12 +201,17 @@ function updateApp(s: SessionStatus): void {
     Object.entries(next).every(([key, value]) => app![key as keyof typeof next] === value) &&
     app.control?.seq === control?.seq;
   if (same) return;
-  app = { ...next, control, sign_out: signOut };
+  app = { ...next, control, sign_out: signOut, set_buffer_minutes: setBufferMinutes };
   publish();
 }
 
 function publish(): void {
   if (panel && hass && app) panel.hass = { ...hass, mixtape_app: { ...app, ...local } };
+}
+
+async function setBufferMinutes(minutes: number): Promise<void> {
+  await invoke!("buffer_set", { minutes });
+  note(`buffer set to ${minutes} minutes`);
 }
 
 async function signOut(): Promise<void> {
