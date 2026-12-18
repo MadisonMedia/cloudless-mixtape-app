@@ -547,7 +547,8 @@ fn due_report(local: &Local) -> Option<Value> {
     };
     s.report = false;
     s.last_report = Some(Instant::now());
-    let playing = s.mode != Mode::Stopped;
+    // a start the engine has not taken up yet plays already, as far as the server knows
+    let playing = s.mode != Mode::Stopped || s.start.is_some();
     let key = (item.clone(), playing, s.last_cmd_id);
     if s.last_reported.as_ref() != Some(&key) {
         log::info!(
