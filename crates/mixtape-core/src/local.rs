@@ -59,12 +59,29 @@ struct WindowItem {
     fetchable: bool,
 }
 
-/// A track in the Vorrat: its Opus packets and how loud to play it.
+/// A track in the Vorrat: its Opus packets and how loud to play it. It is in the Vorrat as
+/// soon as its first packets arrive and grows while the rest loads, so it plays at once.
 struct Track {
-    packets: Vec<Vec<u8>>,
+    packets: Mutex<Vec<Vec<u8>>>,
     pre_skip: usize,
     gain: f32,
     duration_s: f64,
+    /// All packets are there.
+    complete: AtomicBool,
+}
+
+impl Track {
+    fn len(&self) -> usize {
+        self.packets.lock().len()
+    }
+
+    fn packet(&self, index: usize) -> Option<Vec<u8>> {
+        self.packets.lock().get(index).cloned()
+    }
+
+    fn is_complete(&self) -> bool {
+        self.complete.load(Ordering::SeqCst)
+    }
 }
 
 /// What the engine plays right now.
@@ -341,7 +358,7 @@ pub(crate) fn command(cmd: crate::Command) -> bool {
                 .or_else(|| s.current_item_id.clone());
             let index = current.and_then(|c| s.window.iter().position(|w| w.queue_item_id == c));
             // without a network only what is in the Vorrat can play
-            let stored = |i: usize| s.store.contains_key(&s.window[i].queue_item_id);
+            let stored = |i: usize| s.store.get(&s.window[i].queue_item_id).is_some_and(|t| t.is_complete());
             let target = match (cmd, index) {
                 (crate::Command::Next, Some(i)) => (i + 1..s.window.len()).find(|&j| stored(j)),
                 (crate::Command::Previous, Some(i)) => {
@@ -689,35 +706,47 @@ async fn fetcher() {
         };
         let started = Instant::now();
         local.shared.lock().fetching = Some(id.clone());
+        let mut loaded: Option<Arc<Track>> = None;
         let result = tokio::select! {
-            r = fetch_track(&base, &token, &id) => Some(r),
+            r = fetch_track(local, &base, &token, &id, &mut loaded) => Some(r),
             () = local.cancel_fetch.notified() => None,
         };
-        local.shared.lock().fetching = None;
-        let Some(result) = result else {
-            log::info!("local: fetching {id} given up for a start");
-            continue;
-        };
+        let complete = loaded.as_ref().is_some_and(|t| t.is_complete());
+        {
+            let mut s = local.shared.lock();
+            s.fetching = None;
+            if !complete {
+                // a part only: it is fetched anew; an engine playing it waits for that
+                if let Some(track) = &loaded {
+                    if s.store.get(&id).is_some_and(|t| Arc::ptr_eq(t, track)) {
+                        s.store.remove(&id);
+                    }
+                }
+            }
+        }
         match result {
-            Ok(track) => {
+            None => log::info!("local: fetching {id} given up for a start"),
+            Some(Ok(())) if complete => {
+                let track = loaded.expect("complete track");
                 log::info!(
                     "local: fetched {id} ({:.1} min, {} packets) in {:.1} s",
                     track.duration_s / 60.0,
-                    track.packets.len(),
+                    track.len(),
                     started.elapsed().as_secs_f64()
                 );
-                let mut s = local.shared.lock();
-                s.fetch_failures = 0;
-                s.store.insert(id.clone(), Arc::new(track));
-                drop(s);
+                local.shared.lock().fetch_failures = 0;
                 local.wake_engine.notify_all();
             }
-            Err(e) if e.to_string().contains(" 429 ") => {
+            Some(Err(e)) if e.to_string().contains(" 429 ") => {
                 // the server still ends a transfer given up a moment ago
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
-            Err(e) => {
-                log::warn!("local: fetching {id} failed: {e}");
+            Some(Ok(())) | Some(Err(_)) => {
+                let reason = match result {
+                    Some(Err(e)) => e.to_string(),
+                    _ => "incomplete".into(),
+                };
+                log::warn!("local: fetching {id} failed: {reason}");
                 local.shared.lock().fetch_failures += 1;
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
@@ -725,85 +754,153 @@ async fn fetcher() {
     }
 }
 
-async fn fetch_track(base: &str, token: &str, item: &str) -> Result<Track, BoxError> {
+/// Fetch a track into the Vorrat while it arrives. It is added there with its first audio
+/// and is complete when this returns Ok.
+async fn fetch_track(
+    local: &'static Local,
+    base: &str,
+    token: &str,
+    item: &str,
+    loaded: &mut Option<Arc<Track>>,
+) -> Result<(), BoxError> {
     let url = format!("{base}/mixtape/queue_item?queue_item_id={item}&format=opus");
-    let (headers, body) = http_get(&url, token).await?;
-    let header = |name: &str| {
-        headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
-    };
-    let (packets, pre_skip, samples) = parse_ogg_opus(&body)?;
-    let duration_s = header("X-Mixtape-Duration")
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|d| *d > 0.0)
-        .unwrap_or(samples as f64 / f64::from(SAMPLE_RATE));
-    let normalize = header("X-Mixtape-Normalization") == Some("enabled")
-        && header("X-Mixtape-Source-Normalized") != Some("true");
-    let loudness = header("X-Mixtape-Loudness").and_then(|v| v.parse::<f64>().ok());
-    let target = header("X-Mixtape-Target-Loudness")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(-17.0);
-    let gain_db = match (normalize, loudness) {
-        (true, Some(loudness)) => (target - loudness).clamp(-20.0, 10.0),
-        _ => 0.0,
-    };
-    Ok(Track {
-        packets,
-        pre_skip,
-        gain: 10f64.powf(gain_db / 20.0) as f32,
-        duration_s,
+    let mut gain = 1.0f32;
+    let mut duration_s = 0.0f64;
+    let mut ogg = OggReader::default();
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    let mut since_wake = 0usize;
+    http_get(&url, token, &mut |event| {
+        match event {
+            HttpEvent::Headers(headers) => {
+                let header = |name: &str| {
+                    headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                        .map(|(_, v)| v.as_str())
+                };
+                duration_s = header("X-Mixtape-Duration")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let normalize = header("X-Mixtape-Normalization") == Some("enabled")
+                    && header("X-Mixtape-Source-Normalized") != Some("true");
+                let loudness = header("X-Mixtape-Loudness").and_then(|v| v.parse::<f64>().ok());
+                let target = header("X-Mixtape-Target-Loudness")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(-17.0);
+                let gain_db = match (normalize, loudness) {
+                    (true, Some(loudness)) => (target - loudness).clamp(-20.0, 10.0),
+                    _ => 0.0,
+                };
+                gain = 10f64.powf(gain_db / 20.0) as f32;
+            }
+            HttpEvent::Body(data) => {
+                ogg.push(data, &mut pending)?;
+                if loaded.is_none() {
+                    let Some(pre_skip) = ogg.pre_skip else { return Ok(()) };
+                    let track = Arc::new(Track {
+                        packets: Mutex::new(Vec::new()),
+                        pre_skip,
+                        gain,
+                        duration_s,
+                        complete: AtomicBool::new(false),
+                    });
+                    local.shared.lock().store.insert(item.to_string(), track.clone());
+                    *loaded = Some(track);
+                }
+                if let Some(track) = loaded.as_ref() {
+                    if !pending.is_empty() {
+                        since_wake += pending.len();
+                        track.packets.lock().append(&mut pending);
+                        // about every second of audio, and at once for the first
+                        if since_wake >= 50 || track.len() == since_wake {
+                            since_wake = 0;
+                            local.wake_engine.notify_all();
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     })
+    .await?;
+    let track = loaded.as_ref().ok_or("not an Opus stream")?;
+    track.complete.store(true, Ordering::SeqCst);
+    local.wake_engine.notify_all();
+    Ok(())
 }
 
-/// Split an Ogg Opus file into its audio packets; returns them, the pre-skip and the
-/// number of samples (from the last granule position).
-fn parse_ogg_opus(data: &[u8]) -> Result<(Vec<Vec<u8>>, usize, u64), BoxError> {
-    let mut packets = Vec::new();
-    let mut partial: Vec<u8> = Vec::new();
-    let mut pos = 0usize;
-    let mut granule = 0u64;
-    while pos + 27 <= data.len() {
-        if &data[pos..pos + 4] != b"OggS" {
-            return Err("not an Ogg stream".into());
-        }
-        let page_granule = u64::from_le_bytes(data[pos + 6..pos + 14].try_into()?);
-        let segments = data[pos + 26] as usize;
-        let table_end = pos + 27 + segments;
-        if table_end > data.len() {
-            break;
-        }
-        let table = &data[pos + 27..table_end];
-        let mut offset = table_end;
-        for &lace in table {
-            let end = offset + lace as usize;
-            if end > data.len() {
-                return Err("truncated Ogg page".into());
-            }
-            partial.extend_from_slice(&data[offset..end]);
-            offset = end;
-            if lace < 255 {
-                packets.push(std::mem::take(&mut partial));
-            }
-        }
-        if page_granule != u64::MAX {
-            granule = page_granule;
-        }
-        pos = offset;
-    }
-    if packets.len() < 2 || !packets[0].starts_with(b"OpusHead") {
-        return Err("not an Opus stream".into());
-    }
-    let head = &packets[0];
-    let pre_skip = head.get(10..12).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as usize);
-    // OpusHead and OpusTags carry no audio
-    let audio = packets.split_off(2);
-    Ok((audio, pre_skip, granule.saturating_sub(pre_skip as u64)))
+/// Splits an Ogg Opus stream into its audio packets while it arrives.
+#[derive(Default)]
+struct OggReader {
+    buf: Vec<u8>,
+    partial: Vec<u8>,
+    /// Packets seen so far, the two headers included.
+    packets_seen: usize,
+    /// From the OpusHead header, once it is there.
+    pre_skip: Option<usize>,
 }
 
-/// A minimal HTTP/1.1 GET with a bearer token, over TLS for https.
-async fn http_get(url: &str, token: &str) -> Result<(Vec<(String, String)>, Vec<u8>), BoxError> {
+impl OggReader {
+    /// Take more bytes; complete audio packets go to `out`.
+    fn push(&mut self, data: &[u8], out: &mut Vec<Vec<u8>>) -> Result<(), BoxError> {
+        self.buf.extend_from_slice(data);
+        let mut pos = 0usize;
+        loop {
+            if pos + 27 > self.buf.len() {
+                break;
+            }
+            if &self.buf[pos..pos + 4] != b"OggS" {
+                return Err("not an Ogg stream".into());
+            }
+            let segments = self.buf[pos + 26] as usize;
+            let table_end = pos + 27 + segments;
+            if table_end > self.buf.len() {
+                break;
+            }
+            let body: usize = self.buf[pos + 27..table_end].iter().map(|&l| l as usize).sum();
+            if table_end + body > self.buf.len() {
+                break;
+            }
+            let mut offset = table_end;
+            for i in 0..segments {
+                let lace = self.buf[pos + 27 + i] as usize;
+                self.partial.extend_from_slice(&self.buf[offset..offset + lace]);
+                offset += lace;
+                if lace < 255 {
+                    let packet = std::mem::take(&mut self.partial);
+                    self.packets_seen += 1;
+                    match self.packets_seen {
+                        1 => {
+                            if !packet.starts_with(b"OpusHead") {
+                                return Err("not an Opus stream".into());
+                            }
+                            self.pre_skip = Some(
+                                packet.get(10..12).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as usize),
+                            );
+                        }
+                        // OpusTags carries no audio
+                        2 => {}
+                        _ => out.push(packet),
+                    }
+                }
+            }
+            pos = offset;
+        }
+        self.buf.drain(..pos);
+        Ok(())
+    }
+}
+
+enum HttpEvent<'a> {
+    Headers(&'a [(String, String)]),
+    Body(&'a [u8]),
+}
+
+type HttpSink<'a> = dyn FnMut(HttpEvent<'_>) -> Result<(), BoxError> + Send + 'a;
+
+/// A minimal HTTP/1.1 GET with a bearer token, over TLS for https. Hands the headers and
+/// then the body to `sink` while it arrives; Ok once the body is complete.
+async fn http_get(url: &str, token: &str, sink: &mut HttpSink<'_>) -> Result<(), BoxError> {
     let (tls, rest) = if let Some(rest) = url.strip_prefix("https://") {
         (true, rest)
     } else if let Some(rest) = url.strip_prefix("http://") {
@@ -825,80 +922,160 @@ async fn http_get(url: &str, token: &str) -> Result<(Vec<(String, String)>, Vec<
     let tcp = tokio::time::timeout(Duration::from_secs(20), tokio::net::TcpStream::connect((host, port)))
         .await
         .map_err(|_| "connect timed out")??;
-    let response = if tls {
+    if tls {
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let name = rustls::pki_types::ServerName::try_from(host.to_string())?;
         let stream = connector.connect(name, tcp).await?;
-        exchange(stream, request).await?
+        exchange(stream, request, sink).await
     } else {
-        exchange(tcp, request).await?
-    };
-    let split = response
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or("no HTTP header")?;
-    let head = std::str::from_utf8(&response[..split])?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let status: u16 = status_line.split(' ').nth(1).unwrap_or("0").parse().unwrap_or(0);
-    let headers: Vec<(String, String)> = lines
-        .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
-        .collect();
-    if status != 200 {
-        return Err(format!("HTTP {status_line}").into());
+        exchange(tcp, request, sink).await
     }
-    let mut body = response[split + 4..].to_vec();
-    let chunked = headers
-        .iter()
-        .any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked"));
-    if chunked {
-        body = dechunk(&body)?;
-    }
-    Ok((headers, body))
 }
 
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, request: String) -> Result<Vec<u8>, BoxError> {
+/// Without data for this long, a transfer counts as stalled.
+const READ_TIMEOUT: Duration = Duration::from_secs(20);
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    request: String,
+    sink: &mut HttpSink<'_>,
+) -> Result<(), BoxError> {
     stream.write_all(request.as_bytes()).await?;
-    let mut response = Vec::new();
-    // a whole track arrives in seconds; a stalled transfer is given up
-    tokio::time::timeout(Duration::from_secs(120), stream.read_to_end(&mut response))
-        .await
-        .map_err(|_| "transfer timed out")?
-        .or_else(|e| {
+    let mut head: Vec<u8> = Vec::new();
+    let mut body: Option<Body> = None;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = match tokio::time::timeout(READ_TIMEOUT, stream.read(&mut buf))
+            .await
+            .map_err(|_| "transfer stalled")?
+        {
+            Ok(n) => n,
             // servers may close TLS without close_notify after a Connection: close response
-            if e.kind() == std::io::ErrorKind::UnexpectedEof && !response.is_empty() {
-                Ok(0)
-            } else {
-                Err(e)
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+            Err(e) => return Err(e.into()),
+        };
+        if n == 0 {
+            return match body {
+                Some(Body::Raw { .. }) => Ok(()),
+                Some(Body::Chunked(_)) => Err("transfer ended early".into()),
+                None => Err("no HTTP header".into()),
+            };
+        }
+        let data = &buf[..n];
+        if body.is_none() {
+            head.extend_from_slice(data);
+            let Some(split) = head.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if head.len() > 64 * 1024 {
+                    return Err("HTTP header too long".into());
+                }
+                continue;
+            };
+            let text = std::str::from_utf8(&head[..split])?;
+            let mut lines = text.split("\r\n");
+            let status_line = lines.next().unwrap_or_default().to_string();
+            let status: u16 = status_line.split(' ').nth(1).unwrap_or("0").parse().unwrap_or(0);
+            let headers: Vec<(String, String)> = lines
+                .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+                .collect();
+            if status != 200 {
+                return Err(format!("HTTP {status_line}").into());
             }
-        })?;
-    Ok(response)
+            let chunked = headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+            });
+            sink(HttpEvent::Headers(&headers))?;
+            body = Some(if chunked { Body::Chunked(Dechunker::default()) } else { Body::Raw });
+            let rest = head[split + 4..].to_vec();
+            head.clear();
+            if feed(body.as_mut().unwrap(), &rest, sink)? {
+                return Ok(());
+            }
+            continue;
+        }
+        if feed(body.as_mut().unwrap(), data, sink)? {
+            return Ok(());
+        }
+    }
 }
 
-fn dechunk(data: &[u8]) -> Result<Vec<u8>, BoxError> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut pos = 0;
-    loop {
-        let line_end = data[pos..]
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .ok_or("bad chunk")?
-            + pos;
-        let size_text = std::str::from_utf8(&data[pos..line_end])?;
-        let size = usize::from_str_radix(size_text.split(';').next().unwrap_or("0").trim(), 16)?;
-        pos = line_end + 2;
-        if size == 0 {
-            return Ok(out);
+enum Body {
+    Raw,
+    Chunked(Dechunker),
+}
+
+/// Pass body bytes on; returns whether the body is complete.
+fn feed(body: &mut Body, data: &[u8], sink: &mut HttpSink<'_>) -> Result<bool, BoxError> {
+    match body {
+        Body::Raw => {
+            if !data.is_empty() {
+                sink(HttpEvent::Body(data))?;
+            }
+            Ok(false)
         }
-        let end = pos + size;
-        if end > data.len() {
-            return Err("truncated chunk".into());
+        Body::Chunked(d) => {
+            let mut out = Vec::new();
+            let done = d.push(data, &mut out)?;
+            if !out.is_empty() {
+                sink(HttpEvent::Body(&out))?;
+            }
+            Ok(done)
         }
-        out.extend_from_slice(&data[pos..end]);
-        pos = end + 2;
+    }
+}
+
+/// Decodes HTTP chunked transfer encoding while it arrives.
+#[derive(Default)]
+struct Dechunker {
+    line: Vec<u8>,
+    /// Data bytes left in the current chunk, then its CRLF.
+    remaining: usize,
+    crlf: usize,
+    done: bool,
+}
+
+impl Dechunker {
+    /// Take more bytes; the data goes to `out`. Returns whether the last chunk was seen.
+    fn push(&mut self, mut data: &[u8], out: &mut Vec<u8>) -> Result<bool, BoxError> {
+        while !data.is_empty() && !self.done {
+            if self.remaining > 0 {
+                let n = self.remaining.min(data.len());
+                out.extend_from_slice(&data[..n]);
+                self.remaining -= n;
+                data = &data[n..];
+                if self.remaining == 0 {
+                    self.crlf = 2;
+                }
+                continue;
+            }
+            if self.crlf > 0 {
+                self.crlf -= 1;
+                data = &data[1..];
+                continue;
+            }
+            // the size line
+            let byte = data[0];
+            data = &data[1..];
+            if byte != b'\n' {
+                self.line.push(byte);
+                if self.line.len() > 1024 {
+                    return Err("bad chunk".into());
+                }
+                continue;
+            }
+            let text = std::str::from_utf8(&self.line)?.trim_end_matches('\r').to_string();
+            self.line.clear();
+            let size = usize::from_str_radix(text.split(';').next().unwrap_or("").trim(), 16)
+                .map_err(|_| "bad chunk")?;
+            if size == 0 {
+                self.done = true;
+            } else {
+                self.remaining = size;
+            }
+        }
+        Ok(self.done)
     }
 }
 
@@ -1013,7 +1190,18 @@ fn engine() {
             continue;
         }
         match decoding.as_mut() {
-            Some(d) if d.next_packet < d.track.packets.len() => decode_some(d, &local.pcm),
+            Some(d) if d.next_packet < d.track.len() => decode_some(d, &local.pcm),
+            Some(d) if !d.track.is_complete() => {
+                // still loading: play on as it comes. A transfer that broke off is
+                // fetched anew; continue in the new copy at the same packet.
+                let fresh = local.shared.lock().store.get(&d.item).cloned();
+                if let Some(fresh) = fresh {
+                    if !Arc::ptr_eq(&fresh, &d.track) {
+                        d.track = fresh;
+                    }
+                }
+                wait(local, Duration::from_millis(50));
+            }
             Some(d) => {
                 // the track ends: continue with the next item, gaplessly
                 let next = {
@@ -1092,8 +1280,8 @@ fn begin(item: &str, track: Arc<Track>, pos: f64, frame: u64, pcm: &Mutex<Pcm>) 
     if start > 0 {
         let mut samples = 0usize;
         let target = decoding.skip.saturating_sub(SAMPLE_RATE as usize / 4);
-        while decoding.next_packet < decoding.track.packets.len() {
-            let n = packet_samples(&decoding.track.packets[decoding.next_packet]);
+        while let Some(packet) = decoding.track.packet(decoding.next_packet) {
+            let n = packet_samples(&packet);
             if samples + n > target {
                 break;
             }
@@ -1126,10 +1314,10 @@ fn packet_samples(packet: &[u8]) -> usize {
 fn decode_some(d: &mut Decoding, pcm: &Mutex<Pcm>) {
     let mut out = vec![0f32; 5760 * CHANNELS];
     let mut produced: Vec<f32> = Vec::with_capacity(SAMPLE_RATE as usize);
-    while produced.len() < SAMPLE_RATE as usize && d.next_packet < d.track.packets.len() {
-        let packet = &d.track.packets[d.next_packet];
+    while produced.len() < SAMPLE_RATE as usize {
+        let Some(packet) = d.track.packet(d.next_packet) else { break };
         d.next_packet += 1;
-        let n = match d.decoder.decode(packet, 5760, &mut out) {
+        let n = match d.decoder.decode(&packet, 5760, &mut out) {
             Ok(n) => n,
             Err(e) => {
                 log::warn!("local: opus decode: {e}");
@@ -1255,8 +1443,54 @@ mod tests {
     }
 
     #[test]
-    fn dechunks() {
-        assert_eq!(dechunk(b"3\r\nabc\r\n2;x\r\nde\r\n0\r\n\r\n").unwrap(), b"abcde");
+    fn dechunks_in_pieces() {
+        let data = b"3\r\nabc\r\n2;x\r\nde\r\n0\r\n\r\n";
+        for split in 0..data.len() {
+            let mut d = Dechunker::default();
+            let mut out = Vec::new();
+            let first = d.push(&data[..split], &mut out).unwrap();
+            let done = first || d.push(&data[split..], &mut out).unwrap();
+            assert!(done);
+            assert_eq!(out, b"abcde");
+        }
+    }
+
+    #[test]
+    fn ogg_in_pieces() {
+        // an Ogg page with OpusHead, one with OpusTags, one with two audio packets
+        fn page(packets: &[&[u8]]) -> Vec<u8> {
+            let mut table = Vec::new();
+            for p in packets {
+                let mut n = p.len();
+                while n >= 255 {
+                    table.push(255u8);
+                    n -= 255;
+                }
+                table.push(n as u8);
+            }
+            let mut out = b"OggS".to_vec();
+            out.extend_from_slice(&[0u8; 22]);
+            out.push(table.len() as u8);
+            out.extend_from_slice(&table);
+            for p in packets {
+                out.extend_from_slice(p);
+            }
+            out
+        }
+        let mut head = b"OpusHead".to_vec();
+        head.extend_from_slice(&[1, 2, 0x38, 0x01, 0, 0, 0, 0, 0, 0, 0]);
+        let long = vec![7u8; 300];
+        let mut data = page(&[&head]);
+        data.extend(page(&[b"OpusTags"]));
+        data.extend(page(&[&[1, 2, 3], &long]));
+        for split in 0..data.len() {
+            let mut r = OggReader::default();
+            let mut out = Vec::new();
+            r.push(&data[..split], &mut out).unwrap();
+            r.push(&data[split..], &mut out).unwrap();
+            assert_eq!(r.pre_skip, Some(312));
+            assert_eq!(out, vec![vec![1, 2, 3], long.clone()]);
+        }
     }
 
     #[test]
