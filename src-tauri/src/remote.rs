@@ -19,6 +19,8 @@ use tokio::sync::{Notify, mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The network changed: the connection may hang on the old one.
+static RECONNECT: AtomicBool = AtomicBool::new(false);
 static REMOTES: Mutex<String> = Mutex::new(String::new());
 
 struct Handle {
@@ -43,6 +45,15 @@ pub fn set_active(active: bool) {
         if !active {
             REMOTES.lock().clear();
         }
+        handle.wake.notify_one();
+    }
+}
+
+/// The device's network changed: connect anew at once.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn network_changed() {
+    if let Some(handle) = HANDLE.get() {
+        RECONNECT.store(true, Ordering::SeqCst);
         handle.wake.notify_one();
     }
 }
@@ -123,6 +134,7 @@ const ID_SNAPSHOT: u64 = 2;
 
 /// One connection: until it breaks or the service ends (Ok).
 async fn follow(commands: &mut mpsc::UnboundedReceiver<Value>, wake: &Notify) -> Result<(), String> {
+    RECONNECT.store(false, Ordering::SeqCst);
     let (base, token) = tokio::task::spawn_blocking(crate::session::access)
         .await
         .map_err(|e| e.to_string())??;
@@ -160,6 +172,9 @@ async fn follow(commands: &mut mpsc::UnboundedReceiver<Value>, wake: &Notify) ->
     loop {
         if !ACTIVE.load(Ordering::SeqCst) {
             let _ = ws.close(None).await;
+            return Ok(());
+        }
+        if RECONNECT.swap(false, Ordering::SeqCst) {
             return Ok(());
         }
         tokio::select! {

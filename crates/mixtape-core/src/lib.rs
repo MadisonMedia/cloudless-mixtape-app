@@ -140,10 +140,14 @@ struct Inner {
 struct Core {
     data_dir: PathBuf,
     inner: Arc<Mutex<Inner>>,
-    commands: mpsc::UnboundedSender<Command>,
+    commands: mpsc::UnboundedSender<(Command, Instant)>,
     reconnect: Arc<tokio::sync::Notify>,
     endpoints: Arc<Mutex<Vec<Endpoint>>>,
 }
+
+/// A command pressed while the connection is down is dropped after this long, instead of
+/// acting minutes later when the connection is back. (The volume is sent on connecting anyway.)
+const COMMAND_EXPIRES: Duration = Duration::from_secs(5);
 
 static CORE: OnceLock<Core> = OnceLock::new();
 
@@ -301,14 +305,14 @@ pub fn command(command: Command) {
         return;
     }
     if let Some(core) = CORE.get() {
-        let _ = core.commands.send(command);
+        let _ = core.commands.send((command, Instant::now()));
     }
 }
 
 fn run(
     config: Config,
     inner: Arc<Mutex<Inner>>,
-    commands: mpsc::UnboundedReceiver<Command>,
+    commands: mpsc::UnboundedReceiver<(Command, Instant)>,
     reconnect: Arc<tokio::sync::Notify>,
     endpoints: Arc<Mutex<Vec<Endpoint>>>,
 ) {
@@ -454,7 +458,7 @@ impl PlayerOutput for HoldOutput {
 async fn supervise(
     config: Config,
     inner: Arc<Mutex<Inner>>,
-    mut commands: mpsc::UnboundedReceiver<Command>,
+    mut commands: mpsc::UnboundedReceiver<(Command, Instant)>,
     reconnect: Arc<tokio::sync::Notify>,
     endpoints: Arc<Mutex<Vec<Endpoint>>>,
 ) {
@@ -613,7 +617,7 @@ async fn connect_and_play(
     config: &Config,
     endpoint: &Endpoint,
     inner: &Arc<Mutex<Inner>>,
-    commands: &mut mpsc::UnboundedReceiver<Command>,
+    commands: &mut mpsc::UnboundedReceiver<(Command, Instant)>,
     playback: &mut Playback,
     reconnect: &tokio::sync::Notify,
 ) -> Result<(), BoxError> {
@@ -820,7 +824,7 @@ async fn receive_audio(
     clock: SharedClock,
     playback: &mut Playback,
     inner: &Arc<Mutex<Inner>>,
-    commands: &mut mpsc::UnboundedReceiver<Command>,
+    commands: &mut mpsc::UnboundedReceiver<(Command, Instant)>,
     controller: &Controller,
 ) -> Result<(), BoxError> {
     let mut decoder: Option<StreamDecoder> = None;
@@ -829,8 +833,12 @@ async fn receive_audio(
     loop {
         let event = tokio::select! {
             event = session.recv() => event,
-            Some(cmd) = commands.recv() => {
-                run_command(cmd, session, controller).await;
+            Some((cmd, at)) = commands.recv() => {
+                if at.elapsed() > COMMAND_EXPIRES {
+                    log::info!("command {cmd:?} dropped: pressed while the connection was down");
+                } else {
+                    run_command(cmd, session, controller).await;
+                }
                 continue;
             }
         };

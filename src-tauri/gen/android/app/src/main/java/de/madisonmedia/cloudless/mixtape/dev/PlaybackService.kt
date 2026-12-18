@@ -17,6 +17,7 @@ import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.util.Log
 import android.net.Uri
 import androidx.core.app.NotificationCompat
@@ -47,7 +48,10 @@ class PlaybackService : MediaSessionService() {
   override fun onCreate() {
     super.onCreate()
     System.loadLibrary("mixtape_app_lib")
-    val name = "Pixel (Mixtape App)"
+    // The phone's own name (Settings, About phone), as Music Assistant shows the player.
+    val deviceName = Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+      ?.takeIf { it.isNotBlank() } ?: Build.MODEL
+    val name = "$deviceName (Mixtape App)"
     // Also without the app: a media button can start the service after the process ended.
     if (!nativeStart(applicationContext, filesDir.absolutePath, name, Build.MODEL)) {
       note("error: " + "core did not start")

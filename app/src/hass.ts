@@ -61,6 +61,7 @@ export type AccessSource = () => Promise<Access>;
 const READS = new Set(
   [
     "accounts",
+    "app/player",
     "changes",
     "discover",
     "follow/list",
@@ -132,6 +133,15 @@ class CoreAuth extends Auth {
     super(toData(access));
   }
 
+  /**
+   * Asked before every (re)connect. Always "expired": the core hands out its valid token without
+   * a round trip, and with it the address that answers now, e.g. the external one after the
+   * phone left the home network.
+   */
+  override get expired(): boolean {
+    return true;
+  }
+
   override async refreshAccessToken(): Promise<void> {
     this.data = toData(await this.source());
   }
@@ -178,15 +188,23 @@ export class AppConnection {
 
   attach(real: Connection): void {
     this.real = real;
-    for (const sub of this.subs) void this.subscribeReal(sub);
+    for (const sub of this.subs) void this.subscribeReal(sub).catch((err) => console.warn("Mixtape: subscription", sub.message.type, err));
   }
 
   async subscribeMessage<T>(callback: (message: T) => void, message: Record<string, unknown>): Promise<() => void> {
     const sub: Subscription = { callback: callback as (message: unknown) => void, message, closed: false };
+    // Without a connection only Mixtape's snapshot is there (kept); anything else fails and must
+    // not come back to life on the next connection.
+    if (!this.real && message.type !== SNAPSHOT) throw new OfflineError();
     this.subs.add(sub);
-    if (this.real) await this.subscribeReal(sub);
-    else if (message.type === SNAPSHOT) void this.host.keptSnapshot().then((snapshot) => snapshot && !sub.closed && sub.callback(snapshot));
-    else throw new OfflineError();
+    if (this.real) {
+      try {
+        await this.subscribeReal(sub);
+      } catch (err) {
+        this.subs.delete(sub);
+        throw err;
+      }
+    } else void this.host.keptSnapshot().then((snapshot) => snapshot && !sub.closed && sub.callback(snapshot));
     return () => {
       sub.closed = true;
       this.subs.delete(sub);
@@ -234,6 +252,10 @@ interface Kept {
 
 const REGISTRY_EVENTS = ["entity_registry_updated", "device_registry_updated", "area_registry_updated"];
 const RETRY_MS = 10_000;
+/** The connection is pinged this often; without an answer in time it is built anew. A connection
+ * on a network that is gone (Wi-Fi left) may otherwise hang without ever closing. */
+const PING_MS = 30_000;
+const PONG_MS = 10_000;
 
 /**
  * Builds `hass` for the card and calls `onChange` with a new object whenever something the card
@@ -253,6 +275,7 @@ export class HassHost {
   private snapshot: unknown;
   private retry?: ReturnType<typeof setTimeout>;
   private keepTimer?: ReturnType<typeof setTimeout>;
+  private pinger?: ReturnType<typeof setInterval>;
   private stopped = false;
   private replaying = false;
 
@@ -280,7 +303,22 @@ export class HassHost {
     this.stopped = true;
     clearTimeout(this.retry);
     clearTimeout(this.keepTimer);
+    clearInterval(this.pinger);
     this.real?.close();
+  }
+
+  /** Ping the live connection now and then; a silent one is built anew. */
+  private watch(real: Connection): void {
+    clearInterval(this.pinger);
+    this.pinger = setInterval(() => {
+      if (this.stopped || this.real !== real || !real.connected) return;
+      const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("no pong")), PONG_MS));
+      Promise.race([real.ping(), timeout]).catch(() => {
+        if (this.stopped || this.real !== real) return;
+        console.warn("Mixtape: Home Assistant silent, connecting anew");
+        real.reconnect(true);
+      });
+    }, PING_MS);
   }
 
   private scheduleRetry(): void {
@@ -314,6 +352,8 @@ export class HassHost {
 
     real.addEventListener("disconnected", () => this.setOffline(true));
     real.addEventListener("ready", async () => {
+      // the address may have changed with the network (see CoreAuth.expired)
+      this.url = auth.data.hassUrl;
       this.setOffline(false);
       this.language = await loadLanguage(real);
       this.user = (await getUser(real).catch(() => undefined)) ?? this.user;
@@ -341,6 +381,7 @@ export class HassHost {
       });
     });
     this.connection.attach(real);
+    this.watch(real);
     this.setOffline(false);
     void this.replay();
   }

@@ -11,6 +11,7 @@
 //! backups (`allowBackup="false"`).
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -87,6 +88,16 @@ struct Session {
 }
 
 static SESSION: OnceLock<Session> = OnceLock::new();
+
+/// The network changed: the address that answered last may be out of reach now (the internal
+/// one after leaving home), so the next access looks again which one answers.
+static RECHECK_ADDRESS: AtomicBool = AtomicBool::new(false);
+
+/// The device's network changed.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn network_changed() {
+    RECHECK_ADDRESS.store(true, Ordering::SeqCst);
+}
 
 /// A speaker tapped in the phone's media controls, with a number that grows each tap.
 static CONTROL: Mutex<Option<(String, u64)>> = Mutex::new(None);
@@ -419,7 +430,23 @@ impl Session {
         let ha = self.stored.lock().ha.clone().ok_or("Nicht angemeldet")?;
         if let Some(token) = &ha.access_token {
             if ha.access_expires > now() + 60 {
-                let base = ha.access_url.clone().unwrap_or_else(|| ha.url.clone());
+                let mut base = ha.access_url.clone().unwrap_or_else(|| ha.url.clone());
+                if RECHECK_ADDRESS.swap(false, Ordering::SeqCst) {
+                    match reachable(&ha, token) {
+                        Some(found) => {
+                            if found != base {
+                                log::info!("Home Assistant now via {found}");
+                                if let Some(stored) = self.stored.lock().ha.as_mut() {
+                                    stored.access_url = Some(found.clone());
+                                }
+                                self.save();
+                            }
+                            base = found;
+                        }
+                        // nothing answers yet (the new network may not be up): look again next time
+                        None => RECHECK_ADDRESS.store(true, Ordering::SeqCst),
+                    }
+                }
                 return Ok((base, token.clone()));
             }
         }
@@ -552,6 +579,20 @@ fn candidates(ha: &HaAuth) -> Vec<String> {
         }
     }
     list
+}
+
+/// The first of the addresses that answers with this access token, in the usual order.
+fn reachable(ha: &HaAuth, token: &str) -> Option<String> {
+    candidates(ha).into_iter().find(|base| {
+        agent()
+            .get(&format!("{base}/api/"))
+            .header("Authorization", &format!("Bearer {token}"))
+            .config()
+            .timeout_global(Some(Duration::from_secs(4)))
+            .build()
+            .call()
+            .is_ok_and(|response| response.status().is_success())
+    })
 }
 
 /// A plain GET, e.g. for the card Home Assistant serves; at most `limit` bytes.

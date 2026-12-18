@@ -43,8 +43,16 @@ const CONTROL_SILENCE: Duration = Duration::from_secs(45);
 const ITEM_ATTEMPTS: u32 = 4;
 /// Offline, the engine waits this long for an item missing in the Vorrat, then skips it.
 const OFFLINE_SKIP_AFTER: Duration = Duration::from_secs(10);
+/// A command the server has not answered when its connection turns out dead is carried out
+/// offline, if it is at most this old.
+const COMMAND_STILL_MEANT: Duration = Duration::from_secs(50);
+/// Packets decoded again, without output, when playback moves to a fresh copy of a track,
+/// so the decoder settles on the new copy.
+const SETTLE_PACKETS: usize = 4;
 /// The buffer setting's default, in minutes.
 pub const DEFAULT_BUFFER_MINUTES: u32 = 30;
+/// The buffer setting's largest value; the server's window (20 items) limits the Vorrat anyway.
+pub const MAX_BUFFER_MINUTES: u32 = 240;
 
 /// Minutes of music kept ahead in the Vorrat.
 static BUFFER_MINUTES: AtomicU32 = AtomicU32::new(DEFAULT_BUFFER_MINUTES);
@@ -158,6 +166,8 @@ struct Shared {
     skip_sent: Option<String>,
     /// Since when the engine waits for an item that is not in the Vorrat.
     waiting_since: Option<Instant>,
+    /// A command sent to the server and not answered yet, with when.
+    unanswered: Option<(crate::Command, Instant)>,
     /// Sendspin stream is playing (in a group, or until the app takes over).
     streaming: bool,
     take_over_sent: Option<String>,
@@ -190,7 +200,7 @@ pub(crate) fn start(data_dir: PathBuf, endpoints: Arc<Mutex<Vec<Endpoint>>>, run
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
     {
-        BUFFER_MINUTES.store(minutes.max(1), Ordering::SeqCst);
+        BUFFER_MINUTES.store(minutes.clamp(1, MAX_BUFFER_MINUTES), Ordering::SeqCst);
     }
     let local = Local {
         shared: Mutex::new(Shared {
@@ -213,6 +223,7 @@ pub(crate) fn start(data_dir: PathBuf, endpoints: Arc<Mutex<Vec<Endpoint>>>, run
             item_failures: HashMap::new(),
             skip_sent: None,
             waiting_since: None,
+            unanswered: None,
             streaming: false,
             take_over_sent: None,
             fetching: None,
@@ -250,7 +261,7 @@ pub fn buffer_minutes() -> u32 {
 
 /// Change the buffer setting; kept in the data directory.
 pub fn set_buffer_minutes(minutes: u32) {
-    let minutes = minutes.max(1);
+    let minutes = minutes.clamp(1, MAX_BUFFER_MINUTES);
     BUFFER_MINUTES.store(minutes, Ordering::SeqCst);
     if let Some(local) = state() {
         let _ = std::fs::write(local.data_dir.join("buffer_minutes"), minutes.to_string());
@@ -264,7 +275,7 @@ pub(crate) fn network_changed() {
         local.reconnect.notify_one();
         // a transfer on the old network may hang without noticing
         if local.shared.lock().fetching.is_some() {
-            local.cancel_fetch.notify_one();
+            local.cancel_fetch.notify_waiters();
         }
     }
 }
@@ -367,14 +378,32 @@ pub(crate) fn command(cmd: crate::Command) -> bool {
         crate::Command::SetVolume(_) => return false,
     };
     if s.connected && send(local, json!({"type": "command", "command": name})) {
-        // Music Assistant leads: it answers with play or stop
+        // Music Assistant leads: it answers with play or stop. A pause sounds at once, also
+        // when the connection is dead and nobody answers.
+        if matches!(cmd, crate::Command::Pause) {
+            s.paused_at = where_now(&s, &local.pcm);
+            s.mode = Mode::Stopped;
+            s.start = None;
+            drop(s);
+            local.wake_engine.notify_all();
+        } else {
+            s.unanswered = Some((cmd, Instant::now()));
+        }
         return true;
     }
     // offline: act on the Vorrat, report when back
-    let position = current_position(&local.pcm);
+    act_offline(&mut s, &local.pcm, cmd);
+    drop(s);
+    local.wake_engine.notify_all();
+    true
+}
+
+/// Carry a command out on the Vorrat alone, without the server.
+fn act_offline(s: &mut Shared, pcm: &Mutex<Pcm>, cmd: crate::Command) {
+    let position = current_position(pcm);
     match cmd {
         crate::Command::Pause => {
-            s.paused_at = where_now(&s, &local.pcm);
+            s.paused_at = where_now(s, pcm);
             s.mode = Mode::Stopped;
             s.start = None;
         }
@@ -384,9 +413,11 @@ pub(crate) fn command(cmd: crate::Command) -> bool {
             }
         }
         crate::Command::Next | crate::Command::Previous => {
-            let current = position
+            let current = s
+                .start
                 .as_ref()
-                .map(|(item, _, _)| item.clone())
+                .map(|(item, _)| item.clone())
+                .or_else(|| position.as_ref().map(|(item, _, _)| item.clone()))
                 .or_else(|| s.current_item_id.clone());
             let index = current.and_then(|c| s.window.iter().position(|w| w.queue_item_id == c));
             // without a network only what is in the Vorrat can play
@@ -408,9 +439,6 @@ pub(crate) fn command(cmd: crate::Command) -> bool {
         crate::Command::SetVolume(_) => {}
     }
     s.report = true;
-    drop(s);
-    local.wake_engine.notify_all();
-    true
 }
 
 /// Item, position and duration of what the output plays right now.
@@ -476,6 +504,14 @@ async fn control(endpoints: Arc<Mutex<Vec<Endpoint>>>) {
             let mut s = local.shared.lock();
             s.connected = false;
             *local.outgoing.lock() = None;
+            // a command sent into a connection that was already dead: carry it out here
+            if let Some((cmd, at)) = s.unanswered.take() {
+                if s.active && at.elapsed() <= COMMAND_STILL_MEANT {
+                    log::info!("local: {cmd:?} not answered, carried out offline");
+                    act_offline(&mut s, &local.pcm, cmd);
+                    local.wake_engine.notify_all();
+                }
+            }
             drop(s);
         }
         match result {
@@ -622,6 +658,7 @@ fn handle_server_message(local: &Local, msg: Value) {
     let mut s = local.shared.lock();
     match msg["type"].as_str() {
         Some("play") => {
+            s.unanswered = None;
             let item = msg["queue_item_id"].as_str().unwrap_or_default().to_string();
             let mut pos = msg["position_ms"].as_f64().unwrap_or(0.0) / 1000.0;
             s.last_cmd_id = msg["cmd_id"].as_u64().unwrap_or(s.last_cmd_id);
@@ -646,17 +683,20 @@ fn handle_server_message(local: &Local, msg: Value) {
             s.active = true;
             s.current_item_id = Some(item.clone());
             if !s.store.contains_key(&item) && s.fetching.as_ref().is_some_and(|f| *f != item) {
-                local.cancel_fetch.notify_one();
+                local.cancel_fetch.notify_waiters();
             }
             s.start = Some((item, pos));
             s.report = true;
             s.take_over_sent = None;
         }
         Some("stop") => {
+            s.unanswered = None;
             s.last_cmd_id = msg["cmd_id"].as_u64().unwrap_or(s.last_cmd_id);
             log::info!("local: stop");
             if s.active {
-                s.paused_at = where_now(&s, &local.pcm);
+                if let Some(at) = where_now(&s, &local.pcm) {
+                    s.paused_at = Some(at);
+                }
             }
             s.active = false;
             s.mode = Mode::Stopped;
@@ -787,11 +827,16 @@ async fn fetcher() {
             continue;
         };
         let started = Instant::now();
+        // listening before the fetch is announced, so no cancel is missed; and only cancels
+        // meant for this fetch count (no permit is left for the next one)
+        let cancelled = local.cancel_fetch.notified();
+        tokio::pin!(cancelled);
+        cancelled.as_mut().enable();
         local.shared.lock().fetching = Some(id.clone());
         let mut loaded: Option<Arc<Track>> = None;
         let result = tokio::select! {
             r = fetch_track(local, &base, &token, &id, &mut loaded) => Some(r),
-            () = local.cancel_fetch.notified() => None,
+            () = &mut cancelled => None,
         };
         let complete = loaded.as_ref().is_some_and(|t| t.is_complete());
         {
@@ -866,8 +911,19 @@ fn resolve_waiting(local: &Local, s: &mut Shared) {
         return;
     }
     if s.connected {
-        let failed = s.item_failures.get(&item).copied().unwrap_or(0) >= ITEM_ATTEMPTS;
-        if failed && s.skip_sent.as_deref() != Some(item.as_str()) {
+        if s.skip_sent.as_deref() == Some(item.as_str()) {
+            return;
+        }
+        let fetchable = s.window.iter().find(|w| w.queue_item_id == item).is_none_or(|w| w.fetchable);
+        if !fetchable {
+            // a radio station or the like: the queue starts it, and the server streams it
+            log::info!("local: {item} is no file, the stream plays it");
+            s.skip_sent = Some(item.clone());
+            send(
+                local,
+                json!({"type": "command", "command": "take_over", "queue_item_id": item, "position_ms": 0}),
+            );
+        } else if s.item_failures.get(&item).copied().unwrap_or(0) >= ITEM_ATTEMPTS {
             log::warn!("local: {item} cannot be fetched, asking for the next item");
             s.skip_sent = Some(item);
             send(local, json!({"type": "command", "command": "next"}));
@@ -1306,6 +1362,14 @@ fn engine() {
                 }
             }
         }
+        // marks of tracks played out are no longer needed
+        {
+            let mut pcm = local.pcm.lock();
+            let played = pcm.played;
+            while pcm.marks.len() > 1 && pcm.marks[1].frame <= played {
+                pcm.marks.pop_front();
+            }
+        }
         // report track changes as they reach the speaker
         if let Some((item, _, _)) = current_position(&local.pcm) {
             if last_item.as_deref() != Some(item.as_str()) {
@@ -1350,6 +1414,15 @@ fn engine() {
                 let fresh = local.shared.lock().store.get(&d.item).cloned();
                 if let Some(fresh) = fresh {
                     if !Arc::ptr_eq(&fresh, &d.track) {
+                        // The new copy may be encoded a little differently: a fresh decoder
+                        // decodes the last packets again without output and goes on from there.
+                        let back = SETTLE_PACKETS.min(d.next_packet);
+                        let again: usize = (d.next_packet - back..d.next_packet)
+                            .map(|i| fresh.samples_of(i).or_else(|| d.track.samples_of(i)).unwrap_or(0))
+                            .sum();
+                        d.next_packet -= back;
+                        d.skip += again;
+                        d.decoder = opus_rs::OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS).expect("opus decoder");
                         d.track = fresh;
                     }
                 }
