@@ -298,6 +298,17 @@ export class HassHost {
       real.close();
       return;
     }
+    try {
+      await this.setUp(real, auth);
+    } catch (err) {
+      // Half set up: let this one go, the next attempt opens a new one.
+      if (this.real === real) this.real = undefined;
+      real.close();
+      throw err;
+    }
+  }
+
+  private async setUp(real: Connection, auth: CoreAuth): Promise<void> {
     this.real = real;
     this.url = auth.data.hassUrl;
 

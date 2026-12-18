@@ -34,6 +34,15 @@ const CHANNELS: usize = 2;
 const DECODE_AHEAD: Duration = Duration::from_secs(2);
 /// How often the position is reported while playing (Music Assistant extrapolates between).
 const REPORT_EVERY: Duration = Duration::from_secs(15);
+/// The app pings the control connection this often; the server answers every ping. (The
+/// server's own heartbeat is no help: it pings only while the app is silent.)
+const CONTROL_PING: Duration = Duration::from_secs(15);
+/// Without any message for this long, the control connection counts as dead.
+const CONTROL_SILENCE: Duration = Duration::from_secs(45);
+/// Attempts at one item before it counts as not fetchable.
+const ITEM_ATTEMPTS: u32 = 4;
+/// Offline, the engine waits this long for an item missing in the Vorrat, then skips it.
+const OFFLINE_SKIP_AFTER: Duration = Duration::from_secs(10);
 /// The buffer setting's default, in minutes.
 pub const DEFAULT_BUFFER_MINUTES: u32 = 30;
 
@@ -77,6 +86,11 @@ impl Track {
 
     fn packet(&self, index: usize) -> Option<Vec<u8>> {
         self.packets.lock().get(index).cloned()
+    }
+
+    /// Samples per channel in a packet, without copying it.
+    fn samples_of(&self, index: usize) -> Option<usize> {
+        self.packets.lock().get(index).map(|p| packet_samples(p))
     }
 
     fn is_complete(&self) -> bool {
@@ -135,7 +149,15 @@ struct Shared {
     last_report: Option<Instant>,
     http_base: Option<String>,
     token: Option<String>,
+    /// Failed fetches in a row, of any item; many pause fetching for a while.
     fetch_failures: u32,
+    fetch_paused_until: Option<Instant>,
+    /// Failed fetches per item; at [`ITEM_ATTEMPTS`] the item is left out.
+    item_failures: HashMap<String, u32>,
+    /// The item the app asked the server to skip, because it cannot be fetched.
+    skip_sent: Option<String>,
+    /// Since when the engine waits for an item that is not in the Vorrat.
+    waiting_since: Option<Instant>,
     /// Sendspin stream is playing (in a group, or until the app takes over).
     streaming: bool,
     take_over_sent: Option<String>,
@@ -187,6 +209,10 @@ pub(crate) fn start(data_dir: PathBuf, endpoints: Arc<Mutex<Vec<Endpoint>>>, run
             http_base: None,
             token: None,
             fetch_failures: 0,
+            fetch_paused_until: None,
+            item_failures: HashMap::new(),
+            skip_sent: None,
+            waiting_since: None,
             streaming: false,
             take_over_sent: None,
             fetching: None,
@@ -270,12 +296,15 @@ pub(crate) fn release() {
     let Some(local) = state() else { return };
     let mut s = local.shared.lock();
     if s.mode != Mode::Stopped {
-        s.paused_at = current_position(&local.pcm).map(|(item, pos, _)| (item, pos));
+        s.paused_at = where_now(&s, &local.pcm);
     }
     s.mode = Mode::Stopped;
     s.start = None;
+    // Music Assistant must not count on a phone that no longer plays
+    s.report = s.active;
     drop(s);
     local.wake_engine.notify_all();
+    local.wake_control.notify_one();
 }
 
 /// Local playback as the status shows it: playing, item name, position and duration.
@@ -345,7 +374,7 @@ pub(crate) fn command(cmd: crate::Command) -> bool {
     let position = current_position(&local.pcm);
     match cmd {
         crate::Command::Pause => {
-            s.paused_at = position.map(|(item, pos, _)| (item, pos)).or_else(|| s.start.clone());
+            s.paused_at = where_now(&s, &local.pcm);
             s.mode = Mode::Stopped;
             s.start = None;
         }
@@ -390,7 +419,16 @@ fn current_position(pcm: &Mutex<Pcm>) -> Option<(String, f64, f64)> {
     let played = pcm.played;
     let mark = pcm.marks.iter().rev().find(|m| m.frame <= played)?;
     let pos = mark.start_s + (played - mark.frame) as f64 / f64::from(SAMPLE_RATE);
-    Some((mark.item.clone(), pos.min(mark.duration_s.max(pos)), mark.duration_s))
+    let pos = if mark.duration_s > 0.0 { pos.min(mark.duration_s) } else { pos };
+    Some((mark.item.clone(), pos, mark.duration_s))
+}
+
+/// Item and position the player is at: a start the engine has not taken up yet goes before
+/// what the output still plays.
+fn where_now(s: &Shared, pcm: &Mutex<Pcm>) -> Option<(String, f64)> {
+    s.start
+        .clone()
+        .or_else(|| current_position(pcm).map(|(item, pos, _)| (item, pos)))
 }
 
 fn send(local: &Local, message: Value) -> bool {
@@ -490,6 +528,8 @@ async fn run_control(base: &str, token: &str) -> Result<(), BoxError> {
         s.http_base = Some(base.to_string());
         s.token = Some(token.to_string());
         s.fetch_failures = 0;
+        s.fetch_paused_until = None;
+        s.item_failures.clear();
         // tell the server where the app is, so it can continue there
         s.report = s.active;
         *local.outgoing.lock() = Some(tx);
@@ -498,10 +538,13 @@ async fn run_control(base: &str, token: &str) -> Result<(), BoxError> {
     local.wake_fetch.notify_one();
     local.wake_control.notify_one();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut last_message = Instant::now();
+    let mut last_ping = Instant::now();
     loop {
         tokio::select! {
             msg = stream.next() => {
                 let Some(msg) = msg else { return Ok(()) };
+                last_message = Instant::now();
                 match msg? {
                     WsMessage::Text(text) => {
                         if let Ok(value) = serde_json::from_str::<Value>(&text) {
@@ -514,6 +557,14 @@ async fn run_control(base: &str, token: &str) -> Result<(), BoxError> {
             }
             Some(out) = rx.recv() => sink.send(WsMessage::Text(out.into())).await?,
             _ = tick.tick() => {
+                // a connection on a network that is gone may never notice by itself
+                if last_message.elapsed() > CONTROL_SILENCE {
+                    return Err("control connection silent".into());
+                }
+                if last_ping.elapsed() >= CONTROL_PING {
+                    last_ping = Instant::now();
+                    sink.send(WsMessage::Ping(Vec::new().into())).await?;
+                }
                 if let Some(report) = due_report(local) {
                     sink.send(WsMessage::Text(report.to_string().into())).await?;
                 }
@@ -605,9 +656,7 @@ fn handle_server_message(local: &Local, msg: Value) {
             s.last_cmd_id = msg["cmd_id"].as_u64().unwrap_or(s.last_cmd_id);
             log::info!("local: stop");
             if s.active {
-                s.paused_at = current_position(&local.pcm)
-                    .map(|(item, pos, _)| (item, pos))
-                    .or_else(|| s.start.clone());
+                s.paused_at = where_now(&s, &local.pcm);
             }
             s.active = false;
             s.mode = Mode::Stopped;
@@ -696,9 +745,12 @@ fn wanted(s: &Shared) -> Vec<String> {
 
 async fn fetcher() {
     let local = state().unwrap();
+    // "busy" answers in a row: the server still ends a transfer given up a moment ago
+    let mut busy = 0u32;
     loop {
         let job = {
             let mut s = local.shared.lock();
+            resolve_waiting(local, &mut s);
             // in a group the stream plays: nothing comes twice. Alone with the stream
             // still running, the current and the next item are fetched for the take-over.
             let wanted = if s.alone && s.connected {
@@ -714,19 +766,23 @@ async fn fetcher() {
             if s.connected {
                 let keep: Vec<String> = s.window.iter().map(|w| w.queue_item_id.clone()).collect();
                 s.store.retain(|id, _| keep.contains(id));
+                s.item_failures.retain(|id, _| keep.contains(id));
             }
-            let missing = wanted.into_iter().find(|id| !s.store.contains_key(id));
+            if s.fetch_paused_until.is_some_and(|t| Instant::now() >= t) {
+                s.fetch_paused_until = None;
+            }
+            let missing = wanted.into_iter().find(|id| {
+                !s.store.contains_key(id) && s.item_failures.get(id).copied().unwrap_or(0) < ITEM_ATTEMPTS
+            });
             match (missing, s.http_base.clone(), s.token.clone()) {
-                (Some(id), Some(base), Some(token)) if s.fetch_failures < 5 => Some((id, base, token)),
+                (Some(id), Some(base), Some(token)) if s.fetch_paused_until.is_none() => Some((id, base, token)),
                 _ => None,
             }
         };
         let Some((id, base, token)) = job else {
             tokio::select! {
                 () = local.wake_fetch.notified() => {}
-                () = tokio::time::sleep(Duration::from_secs(10)) => {
-                    local.shared.lock().fetch_failures = 0;
-                }
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
             }
             continue;
         };
@@ -750,8 +806,11 @@ async fn fetcher() {
                 }
             }
         }
-        match result {
-            None => log::info!("local: fetching {id} given up for a start"),
+        let error = match result {
+            None => {
+                log::info!("local: fetching {id} given up for a start");
+                continue;
+            }
             Some(Ok(())) if complete => {
                 let track = loaded.expect("complete track");
                 log::info!(
@@ -760,23 +819,75 @@ async fn fetcher() {
                     track.len(),
                     started.elapsed().as_secs_f64()
                 );
-                local.shared.lock().fetch_failures = 0;
+                busy = 0;
+                let mut s = local.shared.lock();
+                s.fetch_failures = 0;
+                s.item_failures.remove(&id);
+                drop(s);
                 local.wake_engine.notify_all();
+                continue;
             }
-            Some(Err(e)) if e.to_string().contains(" 429 ") => {
-                // the server still ends a transfer given up a moment ago
-                tokio::time::sleep(Duration::from_millis(300)).await;
+            Some(Ok(())) => "incomplete".to_string(),
+            Some(Err(e)) => e.to_string(),
+        };
+        if error.contains(" 429 ") {
+            busy = busy.saturating_add(1);
+            let wait = (300u64 << busy.min(5)).min(5_000);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            continue;
+        }
+        log::warn!("local: fetching {id} failed: {error}");
+        {
+            let mut s = local.shared.lock();
+            let attempts = s.item_failures.entry(id.clone()).or_insert(0);
+            *attempts += 1;
+            if *attempts >= ITEM_ATTEMPTS {
+                log::warn!("local: {id} left out after {ITEM_ATTEMPTS} attempts");
             }
-            Some(Ok(())) | Some(Err(_)) => {
-                let reason = match result {
-                    Some(Err(e)) => e.to_string(),
-                    _ => "incomplete".into(),
-                };
-                log::warn!("local: fetching {id} failed: {reason}");
-                local.shared.lock().fetch_failures += 1;
-                tokio::time::sleep(Duration::from_secs(2)).await;
+            s.fetch_failures += 1;
+            if s.fetch_failures >= 5 {
+                log::warn!("local: {} fetches failed in a row, pausing", s.fetch_failures);
+                s.fetch_failures = 0;
+                s.fetch_paused_until = Some(Instant::now() + Duration::from_secs(10));
             }
         }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// The engine waits for an item that does not come. Online, one that cannot be fetched is
+/// skipped by the server; offline, the next item in the Vorrat plays after a while.
+fn resolve_waiting(local: &Local, s: &mut Shared) {
+    if s.mode != Mode::Waiting {
+        return;
+    }
+    let Some((item, _)) = s.start.clone() else { return };
+    if s.store.contains_key(&item) {
+        return;
+    }
+    if s.connected {
+        let failed = s.item_failures.get(&item).copied().unwrap_or(0) >= ITEM_ATTEMPTS;
+        if failed && s.skip_sent.as_deref() != Some(item.as_str()) {
+            log::warn!("local: {item} cannot be fetched, asking for the next item");
+            s.skip_sent = Some(item);
+            send(local, json!({"type": "command", "command": "next"}));
+        }
+        return;
+    }
+    if !s.waiting_since.is_some_and(|t| t.elapsed() >= OFFLINE_SKIP_AFTER) {
+        return;
+    }
+    let Some(index) = s.window.iter().position(|w| w.queue_item_id == item) else { return };
+    let next = s.window[index + 1..]
+        .iter()
+        .find(|w| s.store.get(&w.queue_item_id).is_some_and(|t| t.is_complete()))
+        .map(|w| w.queue_item_id.clone());
+    if let Some(next) = next {
+        log::info!("local: offline, {item} is not in the Vorrat: on with {next}");
+        s.start = Some((next, 0.0));
+        s.waiting_since = None;
+        s.report = true;
+        local.wake_engine.notify_all();
     }
 }
 
@@ -945,19 +1056,26 @@ async fn http_get(url: &str, token: &str, sink: &mut HttpSink<'_>) -> Result<(),
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAuthorization: Bearer {token}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
     );
-    let tcp = tokio::time::timeout(Duration::from_secs(20), tokio::net::TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| "connect timed out")??;
-    if tls {
+    let connect = async {
+        let tcp = tokio::net::TcpStream::connect((host, port)).await?;
+        if !tls {
+            return Ok::<_, BoxError>((Some(tcp), None));
+        }
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
         let name = rustls::pki_types::ServerName::try_from(host.to_string())?;
-        let stream = connector.connect(name, tcp).await?;
-        exchange(stream, request, sink).await
-    } else {
-        exchange(tcp, request, sink).await
+        Ok((None, Some(connector.connect(name, tcp).await?)))
+    };
+    // DNS, TCP and the TLS handshake together: a dead network can stall any of them
+    let (plain, secure) = tokio::time::timeout(Duration::from_secs(20), connect)
+        .await
+        .map_err(|_| "connect timed out")??;
+    match (plain, secure) {
+        (_, Some(stream)) => exchange(stream, request, sink).await,
+        (Some(stream), None) => exchange(stream, request, sink).await,
+        (None, None) => Err("no connection".into()),
     }
 }
 
@@ -1124,37 +1242,45 @@ fn engine() {
     let mut decoding: Option<Decoding> = None;
     let mut last_item: Option<String> = None;
     loop {
-        // what to do
-        let (mode, start) = {
+        // what to do. A start is taken up under the lock, so a stop or another start that
+        // arrives meanwhile is never overwritten.
+        let mode = {
             let mut s = local.shared.lock();
-            (s.mode.clone(), s.start.take())
-        };
-        if let Some((item, pos)) = start {
-            reset_pcm(&local.pcm);
-            decoding = None;
-            let track = local.shared.lock().store.get(&item).cloned();
-            match track {
-                Some(track) => {
-                    decoding = Some(begin(&item, track, pos, 0, &local.pcm));
-                    let mut s = local.shared.lock();
-                    s.mode = Mode::Playing;
-                    // the sound starts now: the server's clock follows from here
-                    s.report = true;
+            match s.start.take() {
+                Some((item, pos)) => {
+                    reset_pcm(&local.pcm);
+                    let track = s.store.get(&item).cloned();
+                    match track {
+                        Some(track) => {
+                            decoding = Some(begin(&item, track, pos, 0, &local.pcm));
+                            s.mode = Mode::Playing;
+                            s.waiting_since = None;
+                            // the sound starts now: the server's clock follows from here
+                            s.report = true;
+                            drop(s);
+                        }
+                        None => {
+                            // wait for the fetcher; keep the start for then
+                            decoding = None;
+                            s.start = Some((item, pos));
+                            s.mode = Mode::Waiting;
+                            s.waiting_since.get_or_insert_with(Instant::now);
+                            drop(s);
+                            local.wake_fetch.notify_one();
+                            wait(local, Duration::from_millis(300));
+                        }
+                    }
+                    local.wake_control.notify_one();
+                    continue;
                 }
                 None => {
-                    // wait for the fetcher; keep the start for then
-                    {
-                        let mut s = local.shared.lock();
-                        s.start = Some((item, pos));
-                        s.mode = Mode::Waiting;
+                    if s.mode == Mode::Stopped {
+                        s.waiting_since = None;
                     }
-                    local.wake_fetch.notify_one();
-                    wait(local, Duration::from_millis(300));
+                    s.mode.clone()
                 }
             }
-            local.wake_control.notify_one();
-            continue;
-        }
+        };
         if mode == Mode::Stopped {
             if output.take().is_some() {
                 log::info!("local: output closed");
@@ -1202,7 +1328,8 @@ fn engine() {
                 drop(pcm);
                 log::info!("local: end of the queue");
                 let mut s = local.shared.lock();
-                s.paused_at = None;
+                // the report tells Music Assistant the queue has played out
+                s.paused_at = current_position(&local.pcm).map(|(item, pos, _)| (item, pos));
                 s.mode = Mode::Stopped;
                 s.report = true;
                 drop(s);
@@ -1306,8 +1433,7 @@ fn begin(item: &str, track: Arc<Track>, pos: f64, frame: u64, pcm: &Mutex<Pcm>) 
     if start > 0 {
         let mut samples = 0usize;
         let target = decoding.skip.saturating_sub(SAMPLE_RATE as usize / 4);
-        while let Some(packet) = decoding.track.packet(decoding.next_packet) {
-            let n = packet_samples(&packet);
+        while let Some(n) = decoding.track.samples_of(decoding.next_packet) {
             if samples + n > target {
                 break;
             }

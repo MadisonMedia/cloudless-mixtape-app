@@ -154,6 +154,9 @@ async fn follow(commands: &mut mpsc::UnboundedReceiver<Value>, wake: &Notify) ->
     let mut entities_sub: Option<(u64, Vec<String>)> = None;
     let mut ping = tokio::time::interval(Duration::from_secs(30));
     ping.tick().await;
+    // Home Assistant answers every ping: silence this long means a dead connection, which on a
+    // network that went away may never fail by itself
+    let mut last_message = std::time::Instant::now();
     loop {
         if !ACTIVE.load(Ordering::SeqCst) {
             let _ = ws.close(None).await;
@@ -162,6 +165,7 @@ async fn follow(commands: &mut mpsc::UnboundedReceiver<Value>, wake: &Notify) ->
         tokio::select! {
             message = receive(&mut ws) => {
                 let message = message?;
+                last_message = std::time::Instant::now();
                 let id = message["id"].as_u64();
                 match (message["type"].as_str(), id) {
                     (Some("result"), Some(ID_OWN)) => {
@@ -208,6 +212,9 @@ async fn follow(commands: &mut mpsc::UnboundedReceiver<Value>, wake: &Notify) ->
                 send(&mut ws, command).await?;
             }
             _ = ping.tick() => {
+                if last_message.elapsed() > Duration::from_secs(75) {
+                    return Err("Home Assistant silent, reconnecting".into());
+                }
                 next_id += 1;
                 send(&mut ws, json!({ "id": next_id, "type": "ping" })).await?;
             }

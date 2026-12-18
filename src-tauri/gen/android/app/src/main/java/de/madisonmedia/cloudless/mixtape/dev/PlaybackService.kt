@@ -200,6 +200,15 @@ class PlaybackService : MediaSessionService() {
   private fun interrupt(reason: String, transient: Boolean) {
     if (!playing || silenced) return
     val id = ++interruption
+    if (player?.isLocal() == true) {
+      // Playing its own queue from the Vorrat: the phone plays alone, also without a network,
+      // where asking about the group fails and the music would run on unheard.
+      note("$reason, playing locally: pausing")
+      resumeOnGain = transient
+      nativeCommand(1)
+      player?.refresh()
+      return
+    }
     note("$reason: quiet, asking about the group")
     nativeLocalMute(true)
     silenced = true
@@ -580,6 +589,9 @@ class PlaybackService : MediaSessionService() {
     }
 
     fun refresh() = invalidateState()
+
+    /** The phone plays its queue itself, from the Vorrat (alone). */
+    fun isLocal(): Boolean = status.optBoolean("local", false)
 
     fun currentItem(): MediaItem = MediaItem.Builder()
       .setMediaId("mixtape")
