@@ -141,6 +141,8 @@ struct Shared {
     take_over_sent: Option<String>,
     /// The item being fetched right now.
     fetching: Option<String>,
+    /// Item, playing and command of the last report, to log only changes.
+    last_reported: Option<(String, bool, u64)>,
 }
 
 struct Local {
@@ -188,6 +190,7 @@ pub(crate) fn start(data_dir: PathBuf, endpoints: Arc<Mutex<Vec<Endpoint>>>, run
             streaming: false,
             take_over_sent: None,
             fetching: None,
+            last_reported: None,
         }),
         pcm: Arc::new(Mutex::new(Pcm::default())),
         wake_engine: Condvar::new(),
@@ -536,13 +539,24 @@ fn due_report(local: &Local) -> Option<Value> {
     if !s.report && !periodic {
         return None;
     }
-    let (item, pos) = match current_position(&local.pcm) {
-        Some((item, pos, _)) if s.mode != Mode::Stopped => (item, pos),
-        _ => s.start.clone().or_else(|| s.paused_at.clone())?,
+    // a start not yet taken up by the engine goes before what the output still plays
+    let (item, pos) = match (s.start.clone(), current_position(&local.pcm)) {
+        (Some(start), _) => start,
+        (None, Some((item, pos, _))) if s.mode != Mode::Stopped => (item, pos),
+        _ => s.paused_at.clone()?,
     };
     s.report = false;
     s.last_report = Some(Instant::now());
     let playing = s.mode != Mode::Stopped;
+    let key = (item.clone(), playing, s.last_cmd_id);
+    if s.last_reported.as_ref() != Some(&key) {
+        log::info!(
+            "local: report {item} at {pos:.1} s, {}, command {}",
+            if playing { "playing" } else { "stopped" },
+            s.last_cmd_id
+        );
+        s.last_reported = Some(key);
+    }
     Some(json!({
         "type": "state",
         "queue_item_id": item,
@@ -559,6 +573,17 @@ fn handle_server_message(local: &Local, msg: Value) {
             let item = msg["queue_item_id"].as_str().unwrap_or_default().to_string();
             let mut pos = msg["position_ms"].as_f64().unwrap_or(0.0) / 1000.0;
             s.last_cmd_id = msg["cmd_id"].as_u64().unwrap_or(s.last_cmd_id);
+            // the server continues where the app plays already: nothing to restart
+            let playing_it = s.mode != Mode::Stopped
+                && current_position(&local.pcm).is_some_and(|(current, _, _)| current == item);
+            if msg["adopt"].as_bool() == Some(true) && playing_it {
+                log::info!("local: the server continues with {item} (command {})", s.last_cmd_id);
+                s.active = true;
+                s.report = true;
+                drop(s);
+                local.wake_control.notify_one();
+                return;
+            }
             // the server resumes in whole seconds; continue where the app stopped exactly
             if let Some((paused_item, paused_pos)) = s.paused_at.take() {
                 if paused_item == item && (paused_pos - pos).abs() < 2.0 {
