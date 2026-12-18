@@ -259,6 +259,8 @@ class PlaybackService : MediaSessionService() {
   private fun onPlayingChanged(playing: Boolean) {
     note(if (playing) "playing" else "not playing")
     this.playing = playing
+    // the other speakers change between remote and local playback (see RemotePlayer.getState)
+    remotes.values.forEach { it.refresh() }
     if (playing) {
       resumeOnGain = false
       requestFocus()
@@ -334,6 +336,8 @@ class PlaybackService : MediaSessionService() {
       }
     }
 
+    fun refresh() = player.refresh()
+
     fun pausedTooLong(now: Long) = pausedSince?.let { now - it > REMOTE_PAUSE_KEEP_MS } ?: false
 
     private fun post(info: JSONObject, playing: Boolean) {
@@ -401,10 +405,16 @@ class PlaybackService : MediaSessionService() {
           Player.COMMAND_GET_TIMELINE,
           Player.COMMAND_SEEK_TO_NEXT,
           Player.COMMAND_SEEK_TO_PREVIOUS,
-          Player.COMMAND_GET_DEVICE_VOLUME,
-          Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS,
-          Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS,
         )
+        .apply {
+          if (!this@PlaybackService.playing) {
+            addAll(
+              Player.COMMAND_GET_DEVICE_VOLUME,
+              Player.COMMAND_SET_DEVICE_VOLUME_WITH_FLAGS,
+              Player.COMMAND_ADJUST_DEVICE_VOLUME_WITH_FLAGS,
+            )
+          }
+        }
         .build()
       return State.Builder()
         .setAvailableCommands(commands)
@@ -412,8 +422,13 @@ class PlaybackService : MediaSessionService() {
         .setPlaybackState(Player.STATE_READY)
         .setPlayWhenReady(playing, Player.PLAY_WHEN_READY_CHANGE_REASON_REMOTE)
         .setContentPositionMs(positionMs(playing))
-        // A speaker in the house: Android offers its volume in the output switcher.
-        .setDeviceInfo(DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE).setMinVolume(0).setMaxVolume(100).build())
+        // A speaker in the house: Android offers its volume in the output switcher. Not
+        // while this phone plays itself: a remote session hides every local session of the
+        // app in Android's media controls, the phone's own included.
+        .setDeviceInfo(
+          if (this@PlaybackService.playing) DeviceInfo.UNKNOWN
+          else DeviceInfo.Builder(DeviceInfo.PLAYBACK_TYPE_REMOTE).setMinVolume(0).setMaxVolume(100).build()
+        )
         .setDeviceVolume(Math.round(info.optDouble("volume", 0.0) * 100).toInt())
         .build()
     }
