@@ -374,6 +374,78 @@ struct Playback {
     /// The previous connection's player, still playing its buffer until the new player's
     /// first audio is due (then dropped), so a reconnect has no gap.
     draining: Option<Draining>,
+    /// While the connection is down: when the held buffer has played out.
+    held_until: Option<Instant>,
+    /// Commands pressed while connecting, for the connection once it is up.
+    pending: Vec<(Command, Instant)>,
+}
+
+impl Playback {
+    fn holding(&self) -> bool {
+        self.player.is_some() || self.draining.is_some()
+    }
+}
+
+/// Longest the buffer can last (Music Assistant sends about 30 s ahead).
+const MAX_HELD: Duration = Duration::from_secs(40);
+
+/// While no connection is up: let the buffered audio play out, then close the output and
+/// report stopped. A pause stops the buffer at once. Without this the output stays open on
+/// an empty buffer (clicks on Android) and the phone keeps showing playing.
+async fn offline_guard(
+    inner: &Arc<Mutex<Inner>>,
+    commands: &mut mpsc::UnboundedReceiver<(Command, Instant)>,
+    playback: &mut Playback,
+) -> std::convert::Infallible {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                if !playback.holding() {
+                    continue;
+                }
+                let until = *playback.held_until.get_or_insert_with(|| held_until(&inner.lock()));
+                if Instant::now() >= until {
+                    log::info!("no connection: the buffer played out, output closed");
+                    stop_held(inner, playback);
+                }
+            }
+            Some((cmd, at)) = commands.recv() => {
+                if matches!(cmd, Command::Pause) && playback.holding() {
+                    log::info!("pause without a connection: buffer stopped");
+                    stop_held(inner, playback);
+                }
+                // still for Music Assistant if the connection is back in time
+                playback.pending.retain(|(_, at)| at.elapsed() <= COMMAND_EXPIRES);
+                playback.pending.push((cmd, at));
+            }
+        }
+    }
+}
+
+/// When the newest received audio is due, as a local time.
+fn held_until(inner: &Inner) -> Instant {
+    let due = inner.newest_chunk_ts.zip(inner.clock.as_ref()).and_then(|(newest, clock)| {
+        clock.lock().server_to_local_instant(newest)
+    });
+    let now = Instant::now();
+    match due {
+        Some(t) => t.min(now + MAX_HELD),
+        // nothing (known) left to play
+        None if inner.newest_chunk_ts.is_none() => now,
+        None => now + MAX_HELD,
+    }
+}
+
+fn stop_held(inner: &Arc<Mutex<Inner>>, playback: &mut Playback) {
+    playback.player = None;
+    playback.draining = None;
+    playback.held_until = None;
+    CONTROLS.lock().clear();
+    let mut i = inner.lock();
+    i.newest_chunk_ts = None;
+    i.status.playing = false;
+    i.status.codec = None;
 }
 
 struct Draining {
@@ -506,6 +578,8 @@ async fn supervise(
     let mut playback = Playback {
         player: None,
         draining: None,
+        held_until: None,
+        pending: Vec::new(),
     };
     let mut index = 0usize;
     let mut failures = 0u32;
@@ -592,6 +666,7 @@ async fn supervise(
                 log::info!("network changed while reconnecting");
                 index = 0;
             }
+            never = offline_guard(&inner, &mut commands, &mut playback) => match never {},
         }
     }
 }
@@ -661,9 +736,12 @@ async fn connect_and_play(
     // Local endpoints fail fast; the remote one may need a moment on mobile data.
     let limit = if endpoint.token.is_some() { 20 } else { 5 };
     log::info!("connecting to {}", endpoint.url);
-    let client = tokio::time::timeout(Duration::from_secs(limit), open(config, endpoint))
-        .await
-        .map_err(|_| format!("connect timed out after {limit} s"))??;
+    let opening = tokio::time::timeout(Duration::from_secs(limit), open(config, endpoint));
+    let client = tokio::select! {
+        opened = opening => opened.map_err(|_| format!("connect timed out after {limit} s"))??,
+        never = offline_guard(inner, commands, playback) => match never {},
+    };
+    playback.held_until = None;
 
     let conn = client.split();
     log::info!("connected to {} via {}", conn.server_hello.name, endpoint.url);
@@ -867,6 +945,13 @@ async fn receive_audio(
     let mut decoder: Option<StreamDecoder> = None;
     let mut received: u64 = 0;
     let mut first_stream = true;
+    for (cmd, at) in std::mem::take(&mut playback.pending) {
+        if at.elapsed() > COMMAND_EXPIRES {
+            log::info!("command {cmd:?} dropped: pressed while the connection was down");
+        } else {
+            run_command(cmd, session, controller).await;
+        }
+    }
     loop {
         let event = tokio::select! {
             event = session.recv() => event,
