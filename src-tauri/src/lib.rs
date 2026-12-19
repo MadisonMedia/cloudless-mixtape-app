@@ -123,6 +123,23 @@ fn buffer_set(minutes: u32) {
     mixtape_core::set_buffer_minutes(minutes);
 }
 
+/// A picture from Home Assistant (cover, image proxy), as bytes for the page to show and read.
+/// The page cannot fetch it itself: Home Assistant allows no requests from the app's origin.
+#[tauri::command]
+async fn image_fetch(url: String) -> Result<tauri::ipc::Response, String> {
+    const MAX_BYTES: u64 = 8 * 1024 * 1024;
+    let bytes = tauri::async_runtime::spawn_blocking(move || session::ha_get(&url, MAX_BYTES))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// The setting from the card: minutes the phone stays connected after a pause, 0 for always.
+#[tauri::command]
+fn pause_set(minutes: u32) {
+    mixtape_core::set_pause_minutes(minutes);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -158,6 +175,8 @@ pub fn run() {
             core_status,
             core_command,
             buffer_set,
+            pause_set,
+            image_fetch,
             app_log,
             card_version,
             card_refresh,

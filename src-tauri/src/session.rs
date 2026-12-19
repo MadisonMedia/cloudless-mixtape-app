@@ -192,6 +192,7 @@ pub fn status_json() -> String {
         "device_name": session.device_name,
         "sendspin_id": mixtape_core::sendspin_id(),
         "buffer_minutes": mixtape_core::buffer_minutes(),
+        "pause_minutes": mixtape_core::pause_minutes(),
         "stored_minutes": stored_minutes,
         "control": CONTROL.lock().as_ref().map(|(entity_id, seq)| json!({ "entity_id": entity_id, "seq": seq })),
         "busy": *session.busy.lock(),
@@ -593,6 +594,34 @@ fn reachable(ha: &HaAuth, token: &str) -> Option<String> {
             .call()
             .is_ok_and(|response| response.status().is_success())
     })
+}
+
+/// A GET from Home Assistant with the person's token, e.g. a cover from its image proxy, which
+/// the page cannot fetch itself (no CORS for the app's origin). An address from the path on uses
+/// the current Home Assistant address. Other hosts are refused: the token stays with HA.
+pub fn ha_get(address: &str, limit: u64) -> Result<Vec<u8>, Error> {
+    let session = session()?;
+    let (base, token) = session.access_token()?;
+    let address = if address.starts_with('/') { format!("{base}{address}") } else { address.to_string() };
+    let target = url::Url::parse(&address).map_err(|e| format!("{address}: {e}"))?;
+    let own = session.stored.lock().ha.as_ref().map(candidates).unwrap_or_default();
+    if !own.iter().any(|b| url::Url::parse(b).is_ok_and(|b| b.origin() == target.origin())) {
+        return Err(format!("{} is not Home Assistant", target.origin().ascii_serialization()));
+    }
+    let mut response = agent()
+        .get(target.as_str())
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("{}: {e}", target.path()))?;
+    if !response.status().is_success() {
+        return Err(format!("{}: {}", target.path(), response.status()));
+    }
+    response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|e| format!("{}: {e}", target.path()))
 }
 
 /// A plain GET, e.g. for the card Home Assistant serves; at most `limit` bytes.

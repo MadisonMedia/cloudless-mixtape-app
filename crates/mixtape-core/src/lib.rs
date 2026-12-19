@@ -9,7 +9,7 @@
 //! playing while the core reconnects, trying each configured endpoint in turn.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -126,6 +126,8 @@ pub struct Status {
     pub stored_minutes: f64,
     /// The buffer setting in minutes.
     pub buffer_minutes: u32,
+    /// How long the phone stays connected after a pause, in minutes; 0 means always.
+    pub pause_minutes: u32,
 }
 
 #[derive(Default)]
@@ -151,6 +153,33 @@ const COMMAND_EXPIRES: Duration = Duration::from_secs(5);
 
 static CORE: OnceLock<Core> = OnceLock::new();
 
+/// After a pause the phone stays connected (and ready as a speaker) this many minutes by
+/// default. The choices the card offers; 0 means it stays connected.
+pub const DEFAULT_PAUSE_MINUTES: u32 = 30;
+pub const PAUSE_CHOICES: [u32; 5] = [5, 15, 30, 60, 0];
+static PAUSE_MINUTES: AtomicU32 = AtomicU32::new(DEFAULT_PAUSE_MINUTES);
+const PAUSE_FILE: &str = "pause_minutes";
+
+/// How long the phone stays connected after a pause, in minutes; 0 means always.
+pub fn pause_minutes() -> u32 {
+    PAUSE_MINUTES.load(Ordering::SeqCst)
+}
+
+/// Change the time the phone stays connected after a pause; kept in the data directory.
+/// A value outside the choices is ignored.
+pub fn set_pause_minutes(minutes: u32) {
+    if !PAUSE_CHOICES.contains(&minutes) {
+        log::warn!("pause setting {minutes} ignored");
+        return;
+    }
+    PAUSE_MINUTES.store(minutes, Ordering::SeqCst);
+    if let Some(core) = CORE.get() {
+        if let Err(e) = std::fs::write(core.data_dir.join(PAUSE_FILE), minutes.to_string()) {
+            log::warn!("pause setting not kept: {e}");
+        }
+    }
+}
+
 /// Start the core once per process. Returns `false` if it was already running.
 pub fn start(config: Config) -> bool {
     let mut started = false;
@@ -164,6 +193,13 @@ pub fn start(config: Config) -> bool {
         let endpoints = Arc::new(Mutex::new(config.endpoints.clone()));
         let thread_endpoints = endpoints.clone();
         let data_dir = config.data_dir.clone();
+        if let Some(minutes) = std::fs::read_to_string(data_dir.join(PAUSE_FILE))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|m| PAUSE_CHOICES.contains(m))
+        {
+            PAUSE_MINUTES.store(minutes, Ordering::SeqCst);
+        }
         std::thread::Builder::new()
             .name("mixtape-core".into())
             .spawn(move || run(config, thread_inner, rx, thread_reconnect, thread_endpoints))
@@ -206,6 +242,7 @@ pub fn status() -> Status {
     }
     drop(inner);
     status.buffer_minutes = local::buffer_minutes();
+    status.pause_minutes = pause_minutes();
     if let Some(l) = local::status() {
         status.local = true;
         status.playing = l.playing;

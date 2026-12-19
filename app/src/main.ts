@@ -20,6 +20,7 @@ interface SessionStatus {
   sendspin_id?: string | null;
   control?: { entity_id: string; seq: number } | null;
   buffer_minutes?: number;
+  pause_minutes?: number;
   stored_minutes?: number | null;
 }
 
@@ -42,6 +43,11 @@ interface MixtapeApp {
   /** Minutes in the Vorrat while the phone plays alone. */
   stored_minutes?: number;
   set_buffer_minutes(minutes: number): Promise<void>;
+  /** Minutes the phone stays connected after a pause; 0 means always. */
+  pause_minutes?: number;
+  set_pause_minutes(minutes: number): Promise<void>;
+  /** A picture from Home Assistant as an address of this page (blob:), readable in a canvas. */
+  image_src(url: string): Promise<string>;
 }
 
 /** The card element, as the Mixtape bundle defines it. */
@@ -192,6 +198,7 @@ function updateApp(s: SessionStatus): void {
     user: s.user ?? null,
     ha_url: s.ha_url ?? "",
     buffer_minutes: s.buffer_minutes,
+    pause_minutes: s.pause_minutes,
     // whole minutes, so the card is not redrawn for every second fetched
     stored_minutes: s.stored_minutes ? Math.round(s.stored_minutes) : undefined,
   };
@@ -201,7 +208,7 @@ function updateApp(s: SessionStatus): void {
     Object.entries(next).every(([key, value]) => app![key as keyof typeof next] === value) &&
     app.control?.seq === control?.seq;
   if (same) return;
-  app = { ...next, control, sign_out: signOut, set_buffer_minutes: setBufferMinutes };
+  app = { ...next, control, sign_out: signOut, set_buffer_minutes: setBufferMinutes, set_pause_minutes: setPauseMinutes, image_src: imageSrc };
   publish();
 }
 
@@ -212,6 +219,38 @@ function publish(): void {
 async function setBufferMinutes(minutes: number): Promise<void> {
   await invoke!("buffer_set", { minutes });
   note(`buffer set to ${minutes} minutes`);
+}
+
+/**
+ * Pictures from Home Assistant, fetched by the app with the person's token: the page itself may
+ * not ask Home Assistant (no CORS for the app's origin), and a picture shown straight from there
+ * cannot be read in a canvas (the card's accent colour). The newest ones stay in memory.
+ */
+const IMAGES_KEPT = 60;
+const images = new Map<string, Promise<string>>();
+
+function imageSrc(url: string): Promise<string> {
+  const kept = images.get(url);
+  if (kept) {
+    // newest last
+    images.delete(url);
+    images.set(url, kept);
+    return kept;
+  }
+  const loading = invoke!<ArrayBuffer>("image_fetch", { url }).then((bytes) => URL.createObjectURL(new Blob([bytes])));
+  images.set(url, loading);
+  loading.catch(() => images.delete(url));
+  while (images.size > IMAGES_KEPT) {
+    const [oldest, src] = images.entries().next().value!;
+    images.delete(oldest);
+    void src.then(URL.revokeObjectURL, () => undefined);
+  }
+  return loading;
+}
+
+async function setPauseMinutes(minutes: number): Promise<void> {
+  await invoke!("pause_set", { minutes });
+  note(`connection after a pause set to ${minutes ? `${minutes} minutes` : "always"}`);
 }
 
 async function signOut(): Promise<void> {

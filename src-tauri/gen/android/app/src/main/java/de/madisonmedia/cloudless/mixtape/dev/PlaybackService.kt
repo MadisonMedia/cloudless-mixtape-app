@@ -61,8 +61,8 @@ class PlaybackService : MediaSessionService() {
     main.post(remotePoll)
     registerReceiver(noisyReceiver, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY))
     // After a pause the service stays in the foreground this long, so the phone stays ready as
-    // a speaker (goal 12, default from the concept). Then Media3 lets go and Android may end
-    // the service; the core disconnects with it (onDestroy).
+    // a speaker (goal 12). The card's setting follows with the first status (onStatus). Then
+    // Media3 lets go and Android may end the service; the core disconnects with it (onDestroy).
     setForegroundServiceTimeoutMs(PAUSE_KEEP_MS)
     val p = CorePlayer(Looper.getMainLooper(), ::onPlayingChanged, ::onStatus, ::onPlayPressed)
     player = p
@@ -93,6 +93,8 @@ class PlaybackService : MediaSessionService() {
 
   private fun audioManager() = getSystemService(AudioManager::class.java)
 
+  private var pauseMinutes = -1
+
   private fun deviceVolume(): Int {
     val am = audioManager()
     val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
@@ -100,6 +102,13 @@ class PlaybackService : MediaSessionService() {
   }
 
   private fun onStatus(status: JSONObject) {
+    // The card's setting for how long the phone stays connected after a pause (0: always).
+    val pause = status.optInt("pause_minutes", -1)
+    if (pause >= 0 && pause != pauseMinutes) {
+      pauseMinutes = pause
+      setForegroundServiceTimeoutMs(if (pause == 0) PAUSE_KEEP_ALWAYS_MS else pause * 60 * 1000L)
+      note("connection after a pause: " + if (pause == 0) "always" else "$pause minutes")
+    }
     val seq = status.optLong("volume_seq", 0)
     if (lastVolumeSeq >= 0 && seq != lastVolumeSeq) {
       // Music Assistant set a volume: the phone follows.
@@ -700,6 +709,8 @@ class PlaybackService : MediaSessionService() {
     private const val REMOTE_NOTIFICATION_BASE = 0x20000
     private const val REMOTE_PAUSE_KEEP_MS = 10 * 60 * 1000L
     private const val PAUSE_KEEP_MS = 30 * 60 * 1000L
+    // "Always": a year. Media3 lets go at once for 0, and Long.MAX_VALUE overflows its timer.
+    private const val PAUSE_KEEP_ALWAYS_MS = 365L * 24 * 60 * 60 * 1000
     @JvmStatic external fun nativeStatus(): String
     @JvmStatic external fun nativeCommand(cmd: Int)
     @JvmStatic external fun nativeNetworkChanged()
