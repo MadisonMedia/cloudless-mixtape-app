@@ -8,6 +8,10 @@
 //! within it; the report after reconnecting lets the server continue there.
 //!
 //! Tracks of streaming services stay in RAM only and are gone when the process ends.
+//!
+//! What plays while the control connection is down, Music Assistant does not hear about. The
+//! app notes those plays (with when listening began) in its data directory and hands them to
+//! the server with the next connection, which puts them into the playlog at their time.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -17,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::{Condvar, Mutex};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
@@ -63,6 +67,8 @@ static STATE: OnceLock<Local> = OnceLock::new();
 struct WindowItem {
     queue_item_id: String,
     #[serde(default)]
+    uri: Option<String>,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     title: Option<String>,
@@ -105,6 +111,40 @@ impl Track {
         self.complete.load(Ordering::SeqCst)
     }
 }
+
+/// A play Music Assistant did not hear about, kept until the server has taken it over.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OfflinePlay {
+    id: String,
+    queue_item_id: String,
+    uri: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    artist: Option<String>,
+    /// When listening began, UTC seconds.
+    played_at: u64,
+    seconds_played: u64,
+    fully_played: bool,
+}
+
+/// The item the speaker plays and how much of it was heard, to note it as a play.
+struct Heard {
+    item: String,
+    uri: Option<String>,
+    title: Option<String>,
+    artist: Option<String>,
+    duration_s: f64,
+    started_at: u64,
+    last_pos: f64,
+    heard_s: f64,
+}
+
+const OFFLINE_PLAYS_FILE: &str = "offline_plays.json";
+/// Plays are kept at most this many; the oldest go first.
+const OFFLINE_PLAYS_KEPT: usize = 2000;
+/// Shorter plays are not noted, like Music Assistant's own reports.
+const MIN_SECONDS_PLAYED: f64 = 5.0;
 
 /// What the engine plays right now.
 #[derive(Debug, Clone, PartialEq)]
@@ -175,6 +215,13 @@ struct Shared {
     fetching: Option<String>,
     /// Item, playing and command of the last report, to log only changes.
     last_reported: Option<(String, bool, u64)>,
+    /// What the speaker plays now, for the plays noted while offline.
+    heard: Option<Heard>,
+    /// Plays the server has not taken over yet.
+    offline_plays: Vec<OfflinePlay>,
+    /// The server takes plays from an offline time and plays items as a stream on request.
+    server_offline_plays: bool,
+    server_play_item: bool,
 }
 
 struct Local {
@@ -228,6 +275,10 @@ pub(crate) fn start(data_dir: PathBuf, endpoints: Arc<Mutex<Vec<Endpoint>>>, run
             take_over_sent: None,
             fetching: None,
             last_reported: None,
+            heard: None,
+            offline_plays: load_offline_plays(&data_dir),
+            server_offline_plays: false,
+            server_play_item: false,
         }),
         pcm: Arc::new(Mutex::new(Pcm::default())),
         wake_engine: Condvar::new(),
@@ -561,6 +612,8 @@ async fn run_control(base: &str, token: &str) -> Result<(), BoxError> {
         let mut s = local.shared.lock();
         s.connected = true;
         s.alone = hello["alone"].as_bool().unwrap_or(false);
+        s.server_offline_plays = hello["offline_plays"].as_bool() == Some(true);
+        s.server_play_item = hello["play_item"].as_bool() == Some(true);
         s.http_base = Some(base.to_string());
         s.token = Some(token.to_string());
         s.fetch_failures = 0;
@@ -569,6 +622,11 @@ async fn run_control(base: &str, token: &str) -> Result<(), BoxError> {
         // tell the server where the app is, so it can continue there
         s.report = s.active;
         *local.outgoing.lock() = Some(tx);
+        // what played offline goes to Music Assistant first
+        if s.server_offline_plays && !s.offline_plays.is_empty() {
+            log::info!("local: handing over {} plays from an offline time", s.offline_plays.len());
+            send(local, json!({"type": "played", "plays": s.offline_plays}));
+        }
     }
     log::info!("local: control connection via {base}");
     local.wake_fetch.notify_one();
@@ -746,6 +804,15 @@ fn handle_server_message(local: &Local, msg: Value) {
             drop(s);
             local.wake_fetch.notify_one();
             local.wake_engine.notify_all();
+            return;
+        }
+        Some("played_ok") => {
+            let ids: Vec<&str> =
+                msg["ids"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+            let before = s.offline_plays.len();
+            s.offline_plays.retain(|p| !ids.contains(&p.id.as_str()));
+            log::info!("local: the server took {} plays over", before - s.offline_plays.len());
+            save_offline_plays(&local.data_dir, &s.offline_plays);
             return;
         }
         Some("mode") => {
@@ -945,10 +1012,13 @@ fn resolve_waiting(local: &Local, s: &mut Shared) {
             // a radio station or the like: the queue starts it, and the server streams it
             log::info!("local: {item} is no file, the stream plays it");
             s.skip_sent = Some(item.clone());
-            send(
-                local,
-                json!({"type": "command", "command": "take_over", "queue_item_id": item, "position_ms": 0}),
-            );
+            let message = if s.server_play_item {
+                json!({"type": "command", "command": "play_item", "queue_item_id": item})
+            } else {
+                // older servers: a take-over at the start lets the queue play it as a stream
+                json!({"type": "command", "command": "take_over", "queue_item_id": item, "position_ms": 0})
+            };
+            send(local, message);
         } else if s.item_failures.get(&item).copied().unwrap_or(0) >= ITEM_ATTEMPTS {
             log::warn!("local: {item} cannot be fetched, asking for the next item");
             s.skip_sent = Some(item);
@@ -1397,7 +1467,8 @@ fn engine() {
             }
         }
         // report track changes as they reach the speaker
-        if let Some((item, _, _)) = current_position(&local.pcm) {
+        if let Some((item, pos, _)) = current_position(&local.pcm) {
+            note_heard(local, &item, pos);
             if last_item.as_deref() != Some(item.as_str()) {
                 if last_item.is_some() {
                     log::info!("local: now {item}");
@@ -1418,6 +1489,9 @@ fn engine() {
                 drop(pcm);
                 log::info!("local: end of the queue");
                 let mut s = local.shared.lock();
+                if let Some(done) = s.heard.take() {
+                    finish_heard(local, &mut s, done);
+                }
                 // the report tells Music Assistant the queue has played out
                 s.paused_at = current_position(&local.pcm).map(|(item, pos, _)| (item, pos));
                 s.mode = Mode::Stopped;
@@ -1490,6 +1564,87 @@ fn engine() {
             }
             None => wait(local, Duration::from_millis(100)),
         }
+    }
+}
+
+/// Follow what the speaker plays. When another item begins, the one before ends as a play;
+/// it is noted if the server did not hear about it (no control connection).
+fn note_heard(local: &Local, item: &str, pos: f64) {
+    let mut s = local.shared.lock();
+    if let Some(heard) = s.heard.as_mut().filter(|h| h.item == item) {
+        // steady progress counts; a seek does not
+        let step = pos - heard.last_pos;
+        if step > 0.0 && step < 2.0 {
+            heard.heard_s += step;
+        }
+        heard.last_pos = pos;
+        return;
+    }
+    let info = s.window.iter().find(|w| w.queue_item_id == item);
+    let next = Heard {
+        item: item.to_string(),
+        uri: info.and_then(|w| w.uri.clone()),
+        title: info.and_then(|w| w.title.clone().or_else(|| w.name.clone())),
+        artist: info.and_then(|w| w.artist.clone()),
+        duration_s: info.and_then(|w| w.duration).unwrap_or(0.0),
+        started_at: unix_now(),
+        last_pos: pos,
+        heard_s: 0.0,
+    };
+    if let Some(done) = s.heard.replace(next) {
+        finish_heard(local, &mut s, done);
+    }
+}
+
+/// A play ended: keep it if Music Assistant did not follow it.
+fn finish_heard(local: &Local, s: &mut Shared, done: Heard) {
+    if s.connected || done.heard_s < MIN_SECONDS_PLAYED {
+        return;
+    }
+    let Some(uri) = done.uri else { return };
+    // like Music Assistant: 90 % heard, or played to its end
+    let fully_played = done.duration_s > 0.0
+        && (done.heard_s >= 0.9 * done.duration_s || done.last_pos >= done.duration_s - 10.0);
+    log::info!("local: offline play of {} noted ({:.0} s)", done.item, done.heard_s);
+    s.offline_plays.push(OfflinePlay {
+        id: format!("{}-{}", done.started_at, done.item),
+        queue_item_id: done.item,
+        uri,
+        title: done.title,
+        artist: done.artist,
+        played_at: done.started_at,
+        seconds_played: done.heard_s as u64,
+        fully_played,
+    });
+    let excess = s.offline_plays.len().saturating_sub(OFFLINE_PLAYS_KEPT);
+    s.offline_plays.drain(..excess);
+    save_offline_plays(&local.data_dir, &s.offline_plays);
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+fn load_offline_plays(data_dir: &std::path::Path) -> Vec<OfflinePlay> {
+    std::fs::read_to_string(data_dir.join(OFFLINE_PLAYS_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Written beside and swapped, so a broken write never loses the plays kept before.
+fn save_offline_plays(data_dir: &std::path::Path, plays: &[OfflinePlay]) {
+    let path = data_dir.join(OFFLINE_PLAYS_FILE);
+    let staged = data_dir.join(format!("{OFFLINE_PLAYS_FILE}.new"));
+    let result = serde_json::to_vec(plays)
+        .map_err(std::io::Error::other)
+        .and_then(|bytes| std::fs::write(&staged, bytes))
+        .and_then(|()| std::fs::rename(&staged, &path));
+    if let Err(e) = result {
+        log::warn!("local: offline plays not kept: {e}");
     }
 }
 
