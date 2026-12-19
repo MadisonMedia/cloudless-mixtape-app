@@ -43,7 +43,7 @@ const CONTROL_SILENCE: Duration = Duration::from_secs(45);
 const ITEM_ATTEMPTS: u32 = 4;
 /// Offline, the engine waits this long for an item missing in the Vorrat, then skips it.
 const OFFLINE_SKIP_AFTER: Duration = Duration::from_secs(10);
-/// A command the server has not answered when its connection turns out dead is carried out
+/// A command not known to have reached the server when its connection turns out dead is carried out
 /// offline, if it is at most this old.
 const COMMAND_STILL_MEANT: Duration = Duration::from_secs(50);
 /// Packets decoded again, without output, when playback moves to a fresh copy of a track,
@@ -166,7 +166,7 @@ struct Shared {
     skip_sent: Option<String>,
     /// Since when the engine waits for an item that is not in the Vorrat.
     waiting_since: Option<Instant>,
-    /// A command sent to the server and not answered yet, with when.
+    /// A command sent to the server and not known to have arrived (no pong, no answer), with when.
     unanswered: Option<(crate::Command, Instant)>,
     /// Sendspin stream is playing (in a group, or until the app takes over).
     streaming: bool,
@@ -576,6 +576,8 @@ async fn run_control(base: &str, token: &str) -> Result<(), BoxError> {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let mut last_message = Instant::now();
     let mut last_ping = Instant::now();
+    // a ping carries when it was sent; its pong proves the server got everything sent before
+    let connected_at = Instant::now();
     loop {
         tokio::select! {
             msg = stream.next() => {
@@ -587,19 +589,43 @@ async fn run_control(base: &str, token: &str) -> Result<(), BoxError> {
                             handle_server_message(local, value);
                         }
                     }
+                    WsMessage::Pong(data) => {
+                        if let Ok(nanos) = <[u8; 8]>::try_from(data.as_ref()) {
+                            let sent = connected_at + Duration::from_nanos(u64::from_be_bytes(nanos));
+                            let mut s = local.shared.lock();
+                            if s.unanswered.as_ref().is_some_and(|(_, at)| *at <= sent) {
+                                // it arrived: Music Assistant decides, nothing to carry out here
+                                s.unanswered = None;
+                            }
+                        }
+                    }
                     WsMessage::Close(_) => return Ok(()),
                     _ => {}
                 }
             }
-            Some(out) = rx.recv() => sink.send(WsMessage::Text(out.into())).await?,
+            Some(out) = rx.recv() => {
+                sink.send(WsMessage::Text(out.into())).await?;
+                // a command: the pong soon tells whether it arrived
+                while let Ok(out) = rx.try_recv() {
+                    sink.send(WsMessage::Text(out.into())).await?;
+                }
+                last_ping = Instant::now();
+                let nanos = connected_at.elapsed().as_nanos() as u64;
+                sink.send(WsMessage::Ping(nanos.to_be_bytes().to_vec().into())).await?;
+            }
             _ = tick.tick() => {
                 // a connection on a network that is gone may never notice by itself
                 if last_message.elapsed() > CONTROL_SILENCE {
                     return Err("control connection silent".into());
                 }
                 if last_ping.elapsed() >= CONTROL_PING {
+                    // what waits to go out goes before the ping
+                    while let Ok(out) = rx.try_recv() {
+                        sink.send(WsMessage::Text(out.into())).await?;
+                    }
                     last_ping = Instant::now();
-                    sink.send(WsMessage::Ping(Vec::new().into())).await?;
+                    let nanos = connected_at.elapsed().as_nanos() as u64;
+                    sink.send(WsMessage::Ping(nanos.to_be_bytes().to_vec().into())).await?;
                 }
                 if let Some(report) = due_report(local) {
                     sink.send(WsMessage::Text(report.to_string().into())).await?;
