@@ -151,12 +151,15 @@ async fn follow(commands: &mut mpsc::UnboundedReceiver<Value>, wake: &Notify) ->
     if receive(&mut ws).await?["type"] != "auth_ok" {
         return Err("Home Assistant refused the access".into());
     }
-    if let Some(sendspin_id) = mixtape_core::sendspin_id() {
-        send(
-            &mut ws,
-            json!({ "id": ID_OWN, "type": "cloudless_mixtape/app/player", "sendspin_id": sendspin_id }),
-        )
-        .await?;
+    let ask_own = |id: u64| {
+        mixtape_core::sendspin_id()
+            .map(|own| json!({ "id": id, "type": "cloudless_mixtape/app/player", "sendspin_id": own }))
+    };
+    // The question for the phone's own player that waits for its answer.
+    let mut own_asked = None;
+    if let Some(question) = ask_own(ID_OWN) {
+        send(&mut ws, question).await?;
+        own_asked = Some(ID_OWN);
     }
     send(&mut ws, json!({ "id": ID_SNAPSHOT, "type": "cloudless_mixtape/subscribe" })).await?;
     log::info!("remote speakers: following via {base}");
@@ -183,8 +186,12 @@ async fn follow(commands: &mut mpsc::UnboundedReceiver<Value>, wake: &Notify) ->
                 last_message = std::time::Instant::now();
                 let id = message["id"].as_u64();
                 match (message["type"].as_str(), id) {
-                    (Some("result"), Some(ID_OWN)) => {
+                    (Some("result"), Some(answered)) if own_asked == Some(answered) => {
+                        own_asked = None;
                         house.own_entity = message["result"]["entity_id"].as_str().map(str::to_string);
+                        if house.own_entity.is_some() {
+                            publish(&house);
+                        }
                     }
                     (Some("event"), Some(ID_SNAPSHOT)) => {
                         let snapshot = &message["event"];
@@ -209,11 +216,26 @@ async fn follow(commands: &mut mpsc::UnboundedReceiver<Value>, wake: &Notify) ->
                             }
                             house.states.clear();
                         }
+                        // After a restart Music Assistant knows the phone a little later than
+                        // the others; until then the phone would show up as a speaker elsewhere.
+                        if house.own_entity.is_none() && own_asked.is_none() {
+                            next_id += 1;
+                            if let Some(question) = ask_own(next_id) {
+                                send(&mut ws, question).await?;
+                                own_asked = Some(next_id);
+                            }
+                        }
                         publish(&house);
                     }
                     (Some("event"), Some(sub)) if entities_sub.as_ref().is_some_and(|(id, _)| *id == sub) => {
                         merge_states(&mut house.states, &message["event"]);
                         publish(&house);
+                    }
+                    // Home Assistant is up before Mixtape is: without the snapshot this
+                    // connection would stay silent for good, so try again on a new one.
+                    (Some("result"), Some(ID_SNAPSHOT)) if message["success"] == false => {
+                        let _ = ws.close(None).await;
+                        return Err(format!("Mixtape does not answer yet: {}", message["error"]["message"]));
                     }
                     (Some("result"), _) if message["success"] == false => {
                         log::warn!("remote speakers: {} failed: {}", id.unwrap_or(0), message["error"]);
