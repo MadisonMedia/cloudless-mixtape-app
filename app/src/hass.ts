@@ -58,6 +58,7 @@ export type AccessSource = () => Promise<Access>;
 
 // Answers kept on the phone. Everything about the library, tags, presets and settings; not what
 // only makes sense live (statistics, previews, queues, imports).
+// Not the lyrics: they are asked for by player, so a kept answer would be the song before.
 const READS = new Set(
   [
     "accounts",
@@ -76,7 +77,6 @@ const READS = new Set(
     "library/recent",
     "library/search",
     "library_mode",
-    "lyrics",
     "open_items",
     "profiles",
     "sources",
