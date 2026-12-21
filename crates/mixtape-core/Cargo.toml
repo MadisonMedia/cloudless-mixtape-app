@@ -22,6 +22,8 @@ base64 = "0.22"
 # Local playback: the audio output, Opus decoding and fetching the Vorrat over TLS.
 cpal = "0.18"
 opus-rs = "=0.1.42"
+# The boot clock, which counts through the phone's sleep.
+libc = "0.2"
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
 webpki-roots = "0.26"
 

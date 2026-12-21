@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
+mod boot_clock;
 mod local;
 pub use local::{DEFAULT_BUFFER_MINUTES, buffer_minutes, set_buffer_minutes};
 
@@ -698,6 +699,7 @@ fn builder(config: &Config) -> ProtocolClientBuilder {
             supported_commands: Some(vec![PlayerStateCommand::SetStaticDelay]),
         })
         .build()
+        .clock(Arc::new(boot_clock::BootClock))
 }
 
 /// Open the Sendspin session, authenticating first when going through MA's proxy.
@@ -791,6 +793,7 @@ async fn watchdog(inner: &Arc<Mutex<Inner>>, clock: &SharedClock) -> BoxError {
     let mut n: u64 = 0;
     let mut synced_once = false;
     let mut stale_since: Option<Instant> = None;
+    let mut sync_log = SyncLog::new();
     loop {
         tick.tick().await;
         n += 1;
@@ -801,7 +804,8 @@ async fn watchdog(inner: &Arc<Mutex<Inner>>, clock: &SharedClock) -> BoxError {
                 s.connected, s.playing, s.lead_s, s.endpoint
             );
         }
-        let _ = inner;
+        let streaming = inner.lock().status.codec.is_some();
+        sync_log.tick(streaming, clock);
         let stale = clock.lock().is_stale();
         if !stale {
             synced_once = true;
@@ -815,6 +819,62 @@ async fn watchdog(inner: &Arc<Mutex<Inner>>, clock: &SharedClock) -> BoxError {
         if since.elapsed() >= STALE_CHECK {
             return "clock sync unanswered, connection dead".into();
         }
+    }
+}
+
+/// Once a minute while a stream runs, how well the clock follows the server: the round trip
+/// (an uneven one shifts the clock by up to half of it) and how far the offset moved. What the
+/// output does with it comes from sendspin-rs itself, see the app's log.
+struct SyncLog {
+    ticks: u32,
+    rtt_min: i64,
+    rtt_max: i64,
+    offset: Option<i64>,
+    slept: i64,
+}
+
+impl SyncLog {
+    const EVERY: u32 = 60;
+
+    fn new() -> Self {
+        Self { ticks: 0, rtt_min: i64::MAX, rtt_max: 0, offset: None, slept: boot_clock::slept_micros() }
+    }
+
+    /// Called every second.
+    fn tick(&mut self, streaming: bool, clock: &SharedClock) {
+        if !streaming {
+            self.ticks = 0;
+            self.rtt_min = i64::MAX;
+            self.rtt_max = 0;
+            return;
+        }
+        let (rtt, offset, settled) = {
+            let clock = clock.lock();
+            let now = clock.clock().now_micros();
+            (clock.rtt_micros(), clock.client_to_server_micros(now).map(|s| s - now), clock.is_settled())
+        };
+        if let Some(rtt) = rtt {
+            self.rtt_min = self.rtt_min.min(rtt);
+            self.rtt_max = self.rtt_max.max(rtt);
+        }
+        // The first line at once: a stream that starts off is the interesting case.
+        if self.ticks % Self::EVERY == 0 {
+            if let Some(offset) = offset {
+                let slept = boot_clock::slept_micros();
+                log::info!(
+                    "sync: rtt {:.1} to {:.1} ms, offset moved {:+.2} ms, settled={settled}, slept {:.1} s since the last line",
+                    self.rtt_min.min(self.rtt_max) as f64 / 1e3,
+                    self.rtt_max as f64 / 1e3,
+                    self.offset.map_or(0, |last| offset - last) as f64 / 1e3,
+                    (slept - self.slept) as f64 / 1e6,
+                );
+                self.offset = Some(offset);
+                self.slept = slept;
+                self.rtt_min = i64::MAX;
+                self.rtt_max = 0;
+            }
+        }
+        self.ticks += 1;
     }
 }
 
