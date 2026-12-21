@@ -97,6 +97,8 @@ const PLAYER: &str = "sendspin::audio::synced_player";
 const PLAYER_LINES: u32 = 40;
 /// Comes with every jitter of the output delay: counted instead of written.
 const SHIFTED: &str = "Output timeline shifted";
+/// Android asks for audio in bursts, so this comes many times a second: counted as well.
+const GAP: &str = "Audio callback gap";
 
 /// The output's lines of one minute.
 #[derive(Default)]
@@ -104,6 +106,7 @@ struct PlayerMinute {
     lines: u32,
     left_out: u32,
     shifts: u32,
+    gaps: u32,
     delay_min: f64,
     delay_max: f64,
 }
@@ -122,6 +125,10 @@ impl PlayerMinute {
             self.shifts += 1;
             return None;
         }
+        if message.starts_with(GAP) {
+            self.gaps += 1;
+            return None;
+        }
         self.lines += 1;
         if self.lines > PLAYER_LINES {
             self.left_out += 1;
@@ -131,10 +138,10 @@ impl PlayerMinute {
     }
 
     fn summary(&self) -> Option<String> {
-        (self.shifts > 0 || self.left_out > 0).then(|| {
+        (self.shifts > 0 || self.gaps > 0 || self.left_out > 0).then(|| {
             format!(
-                "output delay jumped {}x, between {:.1} and {:.1} ms; {} more lines left out",
-                self.shifts, self.delay_min, self.delay_max, self.left_out
+                "output delay jumped {}x, between {:.1} and {:.1} ms; {} callback gaps; {} more lines left out",
+                self.shifts, self.delay_min, self.delay_max, self.gaps, self.left_out
             )
         })
     }
@@ -252,13 +259,16 @@ mod tests {
             );
             assert!(minute.take(line).is_none());
         }
+        for _ in 0..500 {
+            assert!(minute.take(format!("{GAP}: 48.0ms since previous")).is_none());
+        }
         for _ in 0..PLAYER_LINES {
             assert!(minute.take("Sync correction engaged".into()).is_some());
         }
         assert!(minute.take("Sync correction engaged".into()).is_none());
         assert_eq!(
             minute.summary().unwrap(),
-            "output delay jumped 2x, between 38.0 and 52.3 ms; 1 more lines left out"
+            "output delay jumped 2x, between 38.0 and 52.3 ms; 500 callback gaps; 1 more lines left out"
         );
     }
 }
