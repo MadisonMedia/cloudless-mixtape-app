@@ -33,6 +33,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 mod boot_clock;
 mod local;
+pub use boot_clock::slept_micros;
 pub use local::{DEFAULT_BUFFER_MINUTES, buffer_minutes, set_buffer_minutes};
 
 type SharedClock = Arc<Mutex<ClockSync>>;
@@ -60,6 +61,25 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Buffer size announced to the server.
     pub buffer_mb: u32,
+    pub output: Output,
+}
+
+/// How this device plays; the default is a phone's way.
+#[derive(Debug, Clone)]
+pub struct Output {
+    /// The volume is a gain on the player's own audio, not the device's volume: the television
+    /// has one volume for everything it shows. Kept in the data directory.
+    pub software_volume: bool,
+    /// Frames the output asks for at a time; `None` leaves it to the audio system.
+    pub buffer_frames: Option<u32>,
+    /// Play the queue from the Vorrat when alone; without it only the stream plays.
+    pub vorrat: bool,
+}
+
+impl Default for Output {
+    fn default() -> Self {
+        Self { software_volume: false, buffer_frames: None, vorrat: true }
+    }
 }
 
 /// Commands from the UI or the system media controls.
@@ -77,6 +97,13 @@ pub enum Command {
 // Music Assistant's volume commands go to the device ([`Status::volume`]) and the device's
 // changes go back to Music Assistant ([`set_device_volume`]). The software gain stays at 100.
 static DEVICE_VOLUME: AtomicU8 = AtomicU8::new(50);
+/// The volume is a gain on the player's own audio ([`Output::software_volume`]).
+static SOFTWARE_VOLUME: AtomicBool = AtomicBool::new(false);
+const VOLUME_FILE: &str = "volume";
+/// Quiet at first: the device's own volume, which the gain comes on top of, may be all the way up.
+const FIRST_SOFTWARE_VOLUME: u8 = 15;
+/// [`Output::buffer_frames`]; 0 leaves it to the audio system.
+static BUFFER_FRAMES: AtomicU32 = AtomicU32::new(0);
 /// Mute as Music Assistant asked for it.
 static SERVER_MUTED: AtomicBool = AtomicBool::new(false);
 /// The device's own silence (audio focus, headphones unplugged in a group). Music Assistant
@@ -94,6 +121,11 @@ fn apply_mute() {
     for control in CONTROLS.lock().iter() {
         let _ = control.set_mute(muted);
     }
+}
+
+/// The gain for the player's own audio: full unless the volume is a software gain.
+fn gain() -> u8 {
+    if SOFTWARE_VOLUME.load(Ordering::SeqCst) { DEVICE_VOLUME.load(Ordering::SeqCst) } else { 100 }
 }
 
 /// Snapshot of the core state, serialised for the UI and the media session.
@@ -200,6 +232,14 @@ pub fn start(config: Config) -> bool {
             .filter(|m| PAUSE_CHOICES.contains(m))
         {
             PAUSE_MINUTES.store(minutes, Ordering::SeqCst);
+        }
+        BUFFER_FRAMES.store(config.output.buffer_frames.unwrap_or(0), Ordering::SeqCst);
+        if config.output.software_volume {
+            SOFTWARE_VOLUME.store(true, Ordering::SeqCst);
+            let kept = std::fs::read_to_string(data_dir.join(VOLUME_FILE))
+                .ok()
+                .and_then(|s| s.trim().parse::<u8>().ok());
+            DEVICE_VOLUME.store(kept.unwrap_or(FIRST_SOFTWARE_VOLUME).min(100), Ordering::SeqCst);
         }
         std::thread::Builder::new()
             .name("mixtape-core".into())
@@ -364,7 +404,9 @@ fn run(
         .thread_name("mixtape-rt")
         .build()
         .expect("tokio runtime");
-    local::start(config.data_dir.clone(), endpoints.clone(), runtime.handle());
+    if config.output.vorrat {
+        local::start(config.data_dir.clone(), endpoints.clone(), runtime.handle());
+    }
     runtime.block_on(supervise(config, inner, commands, reconnect, endpoints));
 }
 
@@ -545,8 +587,16 @@ impl PlayerOutput for HoldOutput {
         Ok(())
     }
     fn set_volume(&self, volume: u8) -> Result<(), OutputError> {
-        // Not a software gain: the device takes the volume over (see `DEVICE_VOLUME`).
+        // The device takes the volume over (see `DEVICE_VOLUME`), unless it is a software gain.
         let volume = volume.min(100);
+        if SOFTWARE_VOLUME.load(Ordering::SeqCst) {
+            self.inner.set_volume(volume)?;
+            if let Some(core) = CORE.get() {
+                if let Err(e) = std::fs::write(core.data_dir.join(VOLUME_FILE), volume.to_string()) {
+                    log::warn!("volume not kept: {e}");
+                }
+            }
+        }
         if DEVICE_VOLUME.swap(volume, Ordering::SeqCst) != volume {
             log::info!("volume {volume} from Music Assistant");
             let mut core = self.core.lock();
@@ -967,10 +1017,13 @@ fn install_output(
                 });
             }
         }
-        let player = SyncedPlayer::new(format.clone(), Arc::clone(clock), SyncedPlayerConfig::new())
+        let mut settings = SyncedPlayerConfig::new();
+        settings.volume = gain();
+        settings.buffer_size = Some(BUFFER_FRAMES.load(Ordering::SeqCst)).filter(|frames| *frames > 0);
+        let player = SyncedPlayer::new(format.clone(), Arc::clone(clock), settings)
             .map_err(|e| format!("audio output: {e}"))?;
         let control = player.control();
-        let _ = control.set_volume(100);
+        let _ = control.set_volume(gain());
         let _ = control.set_mute(SERVER_MUTED.load(Ordering::SeqCst) || LOCAL_MUTED.load(Ordering::SeqCst));
         {
             // The current player and at most one draining the previous connection's buffer.

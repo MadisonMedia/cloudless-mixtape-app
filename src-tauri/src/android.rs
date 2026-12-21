@@ -51,6 +51,7 @@ pub extern "system" fn Java_de_madisonmedia_cloudless_mixtape_dev_PlaybackServic
         name,
         data_dir: files_dir.join("sendspin"),
         buffer_mb: 64,
+        output: mixtape_core::Output::default(),
     });
     log::info!("core start requested, newly started: {started}");
     mixtape_core::set_active(true);

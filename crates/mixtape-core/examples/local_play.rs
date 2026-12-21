@@ -19,6 +19,7 @@ fn main() {
         name: "Mixtape Local Test".into(),
         data_dir,
         buffer_mb: 64,
+        output: mixtape_core::Output::default(),
     });
     // commands as the phone's media controls send them: play, pause, next, previous
     std::thread::spawn(|| {

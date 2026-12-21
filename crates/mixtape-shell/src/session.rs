@@ -75,6 +75,8 @@ struct MaAccess {
 struct Pending {
     url: String,
     client_id: String,
+    /// Where Home Assistant sends the page afterwards.
+    redirect: String,
     state: String,
 }
 
@@ -241,6 +243,13 @@ pub fn access_json() -> Result<String, Error> {
 
 /// Check the address and remember a login. Returns the address of Home Assistant's login page.
 pub fn begin_login(address: &str) -> Result<String, Error> {
+    begin_login_from(address, None)
+}
+
+/// Like [`begin_login`], for a page this device serves itself: `own` is that page's origin on
+/// the device (`http://127.0.0.1:…`), and Home Assistant sends the browser back to `own` + `/auth`.
+/// Home Assistant accepts a client on the device itself without fetching anything.
+pub fn begin_login_from(address: &str, own: Option<&str>) -> Result<String, Error> {
     let session = session()?;
     let url = normalize(address)?;
     session.set_busy(Some("Home Assistant wird gesucht"));
@@ -250,16 +259,20 @@ pub fn begin_login(address: &str) -> Result<String, Error> {
         session.fail(e.clone());
         return Err(e);
     }
-    let client_id = format!("{url}{CLIENT_PATH}");
+    let (client_id, redirect) = match own {
+        Some(own) => (format!("{own}/"), format!("{own}/auth")),
+        None => (format!("{url}{CLIENT_PATH}"), format!("{url}{REDIRECT_PATH}")),
+    };
     let state = new_id();
     let authorize = format!(
         "{url}/auth/authorize?response_type=code&client_id={}&redirect_uri={}&state={state}",
         encode(&client_id),
-        encode(&format!("{url}{REDIRECT_PATH}")),
+        encode(&redirect),
     );
     *session.pending.lock() = Some(Pending {
         url,
         client_id,
+        redirect,
         state,
     });
     *session.last_error.lock() = None;
@@ -272,7 +285,7 @@ pub fn catch_redirect(address: &str) -> Option<Result<String, Error>> {
     let session = SESSION.get()?;
     let pending = session.pending.lock();
     let pending = pending.as_ref()?;
-    let rest = address.strip_prefix(&format!("{}{REDIRECT_PATH}", pending.url))?;
+    let rest = address.strip_prefix(pending.redirect.as_str())?;
     let query = rest.strip_prefix('?').unwrap_or("");
     let params: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
         .into_owned()
@@ -699,7 +712,7 @@ fn token_request(base: &str, form: &[(&str, &str)]) -> Result<Value, TokenError>
     } else if body["error"] == "invalid_grant" || status.as_u16() == 401 {
         // Only Home Assistant's own answer counts as blocked; a proxy's 403 or 404 does not.
         Err(TokenError::Refused(
-            "Home Assistant hat die Anmeldung dieses Handys gesperrt. Bitte melde dich neu an.".into(),
+            "Home Assistant hat die Anmeldung dieses Geräts gesperrt. Bitte melde dich neu an.".into(),
         ))
     } else if status.is_client_error() {
         let reason = body["error_description"].as_str().or(body["error"].as_str()).unwrap_or("abgelehnt");

@@ -4,12 +4,12 @@
 #[cfg(target_os = "android")]
 mod android;
 
-pub mod applog;
-mod card;
 mod remote;
-mod session;
 
+use std::borrow::Cow;
 use std::sync::Mutex;
+
+use mixtape_shell::{applog, card, session};
 
 /// The app page to go back to after Home Assistant's login page.
 static RETURN_URL: Mutex<Option<tauri::Url>> = Mutex::new(None);
@@ -84,6 +84,21 @@ fn card_version() -> Option<String> {
     card::version()
 }
 
+/// The app's own address scheme: `/card.js` is the kept card.
+fn serve_card(request: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Cow<'static, [u8]>> {
+    let builder = tauri::http::Response::builder()
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Cache-Control", "no-store");
+    match (request.uri().path() == "/card.js").then(card::kept).flatten() {
+        Some(code) => builder
+            .status(200)
+            .header("Content-Type", "text/javascript")
+            .body(Cow::Owned(code))
+            .expect("response"),
+        None => builder.status(404).body(Cow::Borrowed(&b""[..])).expect("response"),
+    }
+}
+
 /// Ask Home Assistant for its card and keep it if it is newer.
 #[tauri::command]
 async fn card_refresh() -> Result<String, String> {
@@ -144,7 +159,7 @@ fn pause_set(minutes: u32) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(login_plugin())
-        .register_uri_scheme_protocol("mixtape", |_ctx, request| card::serve(&request))
+        .register_uri_scheme_protocol("mixtape", |_ctx, request| serve_card(&request))
         .setup(|_app| {
             {
                 use tauri::Manager;
@@ -167,6 +182,7 @@ pub fn run() {
                     name: "Mixtape App (Desktop)".into(),
                     data_dir,
                     buffer_mb: 64,
+                    output: mixtape_core::Output::default(),
                 });
             }
             Ok(())

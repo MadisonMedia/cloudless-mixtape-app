@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mixtape</title>
+<style>
+html,body{margin:0;height:100%;background:#101014;color:#eee;font-family:system-ui,sans-serif;overflow:hidden}
+main{padding:4rem;max-width:44rem;font-size:1.3rem}
+input{font-size:1.3rem;padding:.8rem;width:100%;box-sizing:border-box;background:#222;color:#eee;border:1px solid #444;border-radius:8px}
+button{font-size:1.3rem;padding:.8rem 1.4rem;margin:.8rem 0;border-radius:8px;border:0;background:#3a6df0;color:#fff}
+button.secondary{background:#333}
+button:disabled{opacity:.5}
+main button:focus,main input:focus{outline:4px solid #fff;outline-offset:3px}
+.error{color:#ff8a80}.muted{color:#999}
+[hidden]{display:none!important}
+body.with-card main{display:none}
+#card{height:100vh}
+#card>*{height:100%;min-height:0}
+</style>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<main>
+  <h1>Mixtape</h1>
+  <section id="signin" hidden>
+    <p>Melde dich mit deinem Home Assistant an.</p>
+    <label for="url" class="muted">Adresse von Home Assistant</label>
+    <input id="url" type="url" placeholder="https://homeassistant.local:8123">
+    <button id="go">Anmelden</button>
+  </section>
+  <p id="busy" class="muted"></p>
+  <p id="error" class="error"></p>
+  <section id="retry" hidden>
+    <button id="out" class="secondary">Abmelden</button>
+  </section>
+</main>
+<div id="card" hidden></div>
+</body>
+</html>

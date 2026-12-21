@@ -15,6 +15,7 @@ tauri-build = { version = "2.8.0", features = [] }
 
 [dependencies]
 mixtape-core = { path = "../crates/mixtape-core" }
+mixtape-shell = { path = "../crates/mixtape-shell" }
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 log.workspace = true
@@ -22,15 +23,8 @@ tauri = { version = "2.13.0", features = [] }
 parking_lot.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
-rustls.workspace = true
 futures-util.workspace = true
-url = "2"
-uuid = { version = "1", features = ["v4"] }
-# Already there through rustls; hashes the card like Mixtape does for its address.
-ring = "0.17"
-ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
-android_logger = "0.15"
 ndk-context = "0.1"

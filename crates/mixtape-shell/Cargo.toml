@@ -1,0 +1,26 @@
+[package]
+name = "mixtape-shell"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "What every Mixtape App shell needs around the core: signing in, the kept card, the log"
+
+[dependencies]
+mixtape-core = { path = "../mixtape-core" }
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+log.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+rustls.workspace = true
+futures-util.workspace = true
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+# Already there through rustls; hashes the card like Mixtape does for its address.
+ring = "0.17"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.15"

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sendspin-probe", "crates/mixtape-core", "src-tauri"]
+members = ["crates/sendspin-probe", "crates/mixtape-core", "crates/mixtape-shell", "crates/mixtape-tv", "src-tauri"]
 
 [workspace.package]
 edition = "2024"

@@ -6,6 +6,8 @@ import { type Access, type AppHass, HassHost, type LocalState } from "./hass";
 declare global {
   interface Window {
     __TAURI__?: { core: { invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> } };
+    /** Where the kept card is, if not at the app's own address scheme (the television). */
+    MIXTAPE_CARD_ORIGIN?: string;
   }
 }
 
@@ -22,6 +24,8 @@ interface SessionStatus {
   buffer_minutes?: number;
   pause_minutes?: number;
   stored_minutes?: number | null;
+  /** The device only plays the stream (the television): no Puffer, no letting go after a pause. */
+  stream_only?: boolean;
 }
 
 /** What the card gets beside `hass` inside the app; see `MixtapeApp` in the card. */
@@ -42,10 +46,10 @@ interface MixtapeApp {
   buffer_minutes?: number;
   /** Minutes in the Vorrat while the phone plays alone. */
   stored_minutes?: number;
-  set_buffer_minutes(minutes: number): Promise<void>;
+  set_buffer_minutes?(minutes: number): Promise<void>;
   /** Minutes the phone stays connected after a pause; 0 means always. */
   pause_minutes?: number;
-  set_pause_minutes(minutes: number): Promise<void>;
+  set_pause_minutes?(minutes: number): Promise<void>;
   /** A picture from Home Assistant as an address of this page (blob:), readable in a canvas. */
   image_src(url: string): Promise<string>;
 }
@@ -85,7 +89,7 @@ function loadCard(): Promise<void> {
     } catch {
       // The one in the app then.
     }
-    const origin = navigator.userAgent.includes("Android") ? "http://mixtape.localhost" : "mixtape://localhost";
+    const origin = window.MIXTAPE_CARD_ORIGIN ?? (navigator.userAgent.includes("Android") ? "http://mixtape.localhost" : "mixtape://localhost");
     const bundled: string = "./cloudless-mixtape-card.js?v=app";
     const kept = version ? `${origin}/card.js?v=${version}` : null;
     try {
@@ -197,8 +201,8 @@ function updateApp(s: SessionStatus): void {
     device_name: s.device_name ?? "",
     user: s.user ?? null,
     ha_url: s.ha_url ?? "",
-    buffer_minutes: s.buffer_minutes,
-    pause_minutes: s.pause_minutes,
+    buffer_minutes: s.stream_only ? undefined : s.buffer_minutes,
+    pause_minutes: s.stream_only ? undefined : s.pause_minutes,
     // whole minutes, so the card is not redrawn for every second fetched
     stored_minutes: s.stored_minutes ? Math.round(s.stored_minutes) : undefined,
   };
@@ -208,7 +212,8 @@ function updateApp(s: SessionStatus): void {
     Object.entries(next).every(([key, value]) => app![key as keyof typeof next] === value) &&
     app.control?.seq === control?.seq;
   if (same) return;
-  app = { ...next, control, sign_out: signOut, set_buffer_minutes: setBufferMinutes, set_pause_minutes: setPauseMinutes, image_src: imageSrc };
+  const settings = s.stream_only ? {} : { set_buffer_minutes: setBufferMinutes, set_pause_minutes: setPauseMinutes };
+  app = { ...next, ...settings, control, sign_out: signOut, image_src: imageSrc };
   publish();
 }
 

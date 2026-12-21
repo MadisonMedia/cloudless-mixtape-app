@@ -8,4 +8,5 @@ local.properties
 
 # Built by app/build.sh
 /ui/app.js
+/ui/tv/
 /ui/cloudless-mixtape-card.js

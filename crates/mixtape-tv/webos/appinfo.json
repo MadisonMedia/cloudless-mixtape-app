@@ -1,0 +1,14 @@
+{
+  "id": "de.madisonmedia.cloudless.mixtape",
+  "version": "0.1.0",
+  "vendor": "Matt Madison",
+  "type": "web",
+  "main": "index.html",
+  "title": "Mixtape",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#101014",
+  "iconColor": "#101014",
+  "resolution": "1280x720",
+  "disableBackHistoryAPI": true
+}
