@@ -77,6 +77,9 @@ struct Pending {
     client_id: String,
     /// Where Home Assistant sends the page afterwards.
     redirect: String,
+    /// Proves to Home Assistant that the code comes back to where it was asked for (PKCE); the
+    /// app's own WebView does without, so it works with older Home Assistants too.
+    verifier: Option<String>,
     state: String,
 }
 
@@ -248,7 +251,9 @@ pub fn begin_login(address: &str) -> Result<String, Error> {
 
 /// Like [`begin_login`], for a page this device serves itself: `own` is that page's origin on
 /// the device (`http://127.0.0.1:…`), and Home Assistant sends the browser back to `own` + `/auth`.
-/// Home Assistant accepts a client on the device itself without fetching anything.
+/// Home Assistant accepts a client on the device itself, or on an address of the home network,
+/// without fetching anything. The code travels through a browser and maybe the home network, so
+/// it is of no use without the verifier, which stays here.
 pub fn begin_login_from(address: &str, own: Option<&str>) -> Result<String, Error> {
     let session = session()?;
     let url = normalize(address)?;
@@ -264,15 +269,20 @@ pub fn begin_login_from(address: &str, own: Option<&str>) -> Result<String, Erro
         None => (format!("{url}{CLIENT_PATH}"), format!("{url}{REDIRECT_PATH}")),
     };
     let state = new_id();
-    let authorize = format!(
+    let mut authorize = format!(
         "{url}/auth/authorize?response_type=code&client_id={}&redirect_uri={}&state={state}",
         encode(&client_id),
         encode(&redirect),
     );
+    let verifier = own.map(|_| format!("{}{}", new_id(), new_id()));
+    if let Some(verifier) = &verifier {
+        authorize.push_str(&format!("&code_challenge={}&code_challenge_method=S256", challenge(verifier)));
+    }
     *session.pending.lock() = Some(Pending {
         url,
         client_id,
         redirect,
+        verifier,
         state,
     });
     *session.last_error.lock() = None;
@@ -394,14 +404,15 @@ impl Session {
             return Err("Keine Anmeldung offen".into());
         };
         self.set_busy(Some("Anmeldung wird abgeschlossen"));
-        let reply = token_request(
-            &pending.url,
-            &[
-                ("grant_type", "authorization_code"),
-                ("code", code),
-                ("client_id", &pending.client_id),
-            ],
-        )?;
+        let mut form = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("client_id", pending.client_id.as_str()),
+        ];
+        if let Some(verifier) = &pending.verifier {
+            form.push(("code_verifier", verifier));
+        }
+        let reply = token_request(&pending.url, &form)?;
         let refresh_token = reply["refresh_token"]
             .as_str()
             .ok_or("Home Assistant hat kein Erneuerungstoken geschickt")?
@@ -578,6 +589,13 @@ fn normalize(address: &str) -> Result<String, Error> {
         return Err(format!("Ungültige Adresse: {address}"));
     }
     Ok(parsed.origin().ascii_serialization())
+}
+
+/// The PKCE challenge for a verifier (S256).
+fn challenge(verifier: &str) -> String {
+    use base64::Engine as _;
+    let digest = ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
 }
 
 fn encode(value: &str) -> String {
@@ -805,6 +823,15 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn challenge_as_in_the_standard() {
+        // RFC 7636, appendix B
+        assert_eq!(
+            challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
 
     #[test]
     fn addresses_are_normalized() {

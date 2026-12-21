@@ -3,4 +3,5 @@
 
 import "./tv-bridge";
 import "./main";
+import "./tv-pair";
 import "./tv-remote";

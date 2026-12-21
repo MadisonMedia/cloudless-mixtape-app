@@ -17,6 +17,7 @@ tokio-tungstenite.workspace = true
 rustls.workspace = true
 futures-util.workspace = true
 url = "2"
+base64 = "0.22"
 uuid = { version = "1", features = ["v4"] }
 # Already there through rustls; hashes the card like Mixtape does for its address.
 ring = "0.17"

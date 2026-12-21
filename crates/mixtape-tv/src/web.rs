@@ -10,6 +10,8 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use mixtape_shell::{applog, card, session};
+
+use crate::pair;
 use serde_json::{Value, json};
 use tiny_http::{Header, Method, Request, Response, Server};
 
@@ -131,6 +133,7 @@ fn invoke(command: &str, arguments: &Value, origin: &str) -> Result<Answer, Stri
         }
         "ha_access" => session::access_json().map(|access| Answer::Json(access.into())),
         "login_start" => session::begin_login_from(&text("url"), Some(origin)).map(|url| Answer::Json(url.into())),
+        "pair_start" => pair::start().map(|(url, code)| Answer::Json(json!({ "url": url, "code": code }))),
         "logout" => session::logout().and(done),
         "card_version" => Ok(Answer::Json(json!(card::version().or_else(|| card::version_of(CARD))))),
         "card_refresh" => card::refresh().map(|answer| Answer::Json(answer.to_string().into())),

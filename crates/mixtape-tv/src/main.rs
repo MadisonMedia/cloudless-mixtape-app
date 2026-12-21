@@ -4,6 +4,7 @@
 //! The television only plays the stream, without a Vorrat: it stays in its network. In standby it
 //! sleeps with everything on it; after waking, the connections are built up again.
 
+mod pair;
 mod pulse;
 mod web;
 
