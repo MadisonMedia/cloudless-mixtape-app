@@ -73,10 +73,7 @@ fn answer(request: &mut Request, origin: &str) -> Reply {
         (Method::Get, "/") => reply(200, HTML, PAGE.to_vec()),
         (Method::Get, "/app.js") => reply(200, JAVASCRIPT, SCRIPT.to_vec()),
         (Method::Get, "/cloudless-mixtape-card.js") => reply(200, JAVASCRIPT, CARD.to_vec()),
-        (Method::Get, "/card.js") => match card::kept() {
-            Some(code) => reply(200, JAVASCRIPT, code),
-            None => reply(404, "text/plain", Vec::new()),
-        },
+        (Method::Get, "/card.js") => reply(200, JAVASCRIPT, card::kept().unwrap_or_else(|| CARD.to_vec())),
         (Method::Get, "/auth") => {
             finish_login(&format!("{origin}{address}"));
             reply(303, "text/plain", Vec::new())
@@ -135,7 +132,7 @@ fn invoke(command: &str, arguments: &Value, origin: &str) -> Result<Answer, Stri
         "ha_access" => session::access_json().map(|access| Answer::Json(access.into())),
         "login_start" => session::begin_login_from(&text("url"), Some(origin)).map(|url| Answer::Json(url.into())),
         "logout" => session::logout().and(done),
-        "card_version" => Ok(Answer::Json(json!(card::version()))),
+        "card_version" => Ok(Answer::Json(json!(card::version().or_else(|| card::version_of(CARD))))),
         "card_refresh" => card::refresh().map(|answer| Answer::Json(answer.to_string().into())),
         "app_log" => {
             applog::note("page", &text("message"));
