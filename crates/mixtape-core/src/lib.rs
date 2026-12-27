@@ -298,6 +298,8 @@ pub fn status() -> Status {
             status.album = l.album;
             status.artwork_url = None;
         }
+    } else if local::had_player_last() {
+        status.playing = false;
     }
     status
 }

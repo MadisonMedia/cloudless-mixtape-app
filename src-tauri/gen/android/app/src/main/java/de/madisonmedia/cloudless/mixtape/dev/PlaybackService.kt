@@ -547,6 +547,8 @@ class PlaybackService : MediaSessionService() {
   override fun onDestroy() {
     note("service destroyed")
     destroyed = true
+    // The core outlives the service: a silence left behind would keep the next one quiet.
+    nativeLocalMute(false)
     try { unregisterReceiver(noisyReceiver) } catch (e: Exception) {}
     focusRequest?.let { getSystemService(AudioManager::class.java).abandonAudioFocusRequest(it) }
     focusRequest = null

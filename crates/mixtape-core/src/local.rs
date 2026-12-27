@@ -210,6 +210,9 @@ struct Shared {
     unanswered: Option<(crate::Command, Instant)>,
     /// Sendspin stream is playing (in a group, or until the app takes over).
     streaming: bool,
+    /// Local playback had the player last; no stream has started since. What Sendspin says
+    /// about playing is then out of date (see [`had_player_last`]).
+    had_player: bool,
     take_over_sent: Option<String>,
     /// The item being fetched right now.
     fetching: Option<String>,
@@ -272,6 +275,7 @@ pub(crate) fn start(data_dir: PathBuf, endpoints: Arc<Mutex<Vec<Endpoint>>>, run
             waiting_since: None,
             unanswered: None,
             streaming: false,
+            had_player: false,
             take_over_sent: None,
             fetching: None,
             last_reported: None,
@@ -336,6 +340,7 @@ pub(crate) fn stream_started() {
     let Some(local) = state() else { return };
     let mut s = local.shared.lock();
     s.streaming = true;
+    s.had_player = false;
     if s.active {
         log::info!("local: the stream takes over");
         s.active = false;
@@ -351,6 +356,14 @@ pub(crate) fn stream_ended() {
     if let Some(local) = state() {
         local.shared.lock().streaming = false;
     }
+}
+
+/// Whether local playback was the last to play. When the app takes over from a stream, the
+/// server ends the stream but leaves its Sendspin group on "playing". After a pause that
+/// would count again: the phone would seem to play on, keep the audio focus, and start by
+/// itself (or stay quiet) after another app was heard.
+pub(crate) fn had_player_last() -> bool {
+    state().is_some_and(|local| local.shared.lock().had_player)
 }
 
 /// The host lets go of playback (Android stopped the service): stop at once.
@@ -752,6 +765,7 @@ fn handle_server_message(local: &Local, msg: Value) {
             if msg["adopt"].as_bool() == Some(true) && playing_it {
                 log::info!("local: the server continues with {item} (command {})", s.last_cmd_id);
                 s.active = true;
+                s.had_player = true;
                 s.report = true;
                 drop(s);
                 local.wake_control.notify_one();
@@ -765,6 +779,7 @@ fn handle_server_message(local: &Local, msg: Value) {
             }
             log::info!("local: play {item} from {pos:.1} s");
             s.active = true;
+            s.had_player = true;
             s.current_item_id = Some(item.clone());
             if !s.store.contains_key(&item) && s.fetching.as_ref().is_some_and(|f| *f != item) {
                 local.cancel_fetch.notify_waiters();
@@ -841,6 +856,7 @@ fn try_take_over(local: &Local, s: &mut Shared, position: i64) {
     s.take_over_sent = Some(item.clone());
     // the server answers with nothing: the queue just continues; play from the file now
     s.active = true;
+    s.had_player = true;
     s.start = Some((item.clone(), position as f64 / 1000.0));
     s.report = true;
     send(
@@ -1448,6 +1464,11 @@ fn engine() {
             continue;
         }
         // playing
+        if output.as_ref().is_some_and(Output::is_lost) {
+            // e.g. headphones that came or went: go on through the device used now
+            log::warn!("local: output lost, reopening");
+            output = None;
+        }
         if output.is_none() {
             match Output::open(local.pcm.clone()) {
                 Ok(o) => output = Some(o),
@@ -1746,17 +1767,21 @@ fn decode_some(d: &mut Decoding, pcm: &Mutex<Pcm>) {
 /// The audio output; the stream lives on its own thread (it is not `Send` everywhere).
 struct Output {
     stop: Arc<AtomicBool>,
+    /// The stream broke off and stays silent; a new one is needed.
+    lost: Arc<AtomicBool>,
 }
 
 impl Output {
     fn open(pcm: Arc<Mutex<Pcm>>) -> Result<Self, BoxError> {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
+        let lost = Arc::new(AtomicBool::new(false));
+        let thread_lost = lost.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         std::thread::Builder::new()
             .name("mixtape-local-out".into())
             .spawn(move || {
-                let stream = match open_stream(pcm) {
+                let stream = match open_stream(pcm, thread_lost) {
                     Ok(s) => {
                         let _ = ready_tx.send(Ok(()));
                         s
@@ -1775,7 +1800,11 @@ impl Output {
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "audio output did not start")??;
         log::info!("local: output open");
-        Ok(Self { stop })
+        Ok(Self { stop, lost })
+    }
+
+    fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::SeqCst)
     }
 }
 
@@ -1787,7 +1816,7 @@ impl Drop for Output {
 
 static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 
-fn open_stream(pcm: Arc<Mutex<Pcm>>) -> Result<cpal::Stream, BoxError> {
+fn open_stream(pcm: Arc<Mutex<Pcm>>, lost: Arc<AtomicBool>) -> Result<cpal::Stream, BoxError> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{Sample, SampleFormat};
 
@@ -1802,6 +1831,7 @@ fn open_stream(pcm: Arc<Mutex<Pcm>>) -> Result<cpal::Stream, BoxError> {
     macro_rules! build {
         ($sample:ty) => {{
             let pcm = pcm.clone();
+            let lost = lost.clone();
             device.build_output_stream(
                 config,
                 move |data: &mut [$sample], _: &cpal::OutputCallbackInfo| {
@@ -1821,7 +1851,14 @@ fn open_stream(pcm: Arc<Mutex<Pcm>>) -> Result<cpal::Stream, BoxError> {
                     }
                     pcm.played += (available / CHANNELS) as u64;
                 },
-                |e| log::warn!("local: output error: {e}"),
+                move |e| {
+                    use cpal::ErrorKind::{DeviceChanged, RealtimeDenied, Xrun};
+                    // after these the stream plays on
+                    if !matches!(e.kind(), DeviceChanged | RealtimeDenied | Xrun) {
+                        log::warn!("local: output error: {e}");
+                        lost.store(true, Ordering::SeqCst);
+                    }
+                },
                 None,
             )?
         }};
