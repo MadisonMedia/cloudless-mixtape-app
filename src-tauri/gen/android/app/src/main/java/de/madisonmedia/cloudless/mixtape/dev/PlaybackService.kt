@@ -190,6 +190,8 @@ class PlaybackService : MediaSessionService() {
         if (resumeOnGain) {
           note("audio focus back, playing again")
           resumeOnGain = false
+          // Back before the pause arrived: nothing else would end the silence of interrupt().
+          nativeLocalMute(false)
           nativeCommand(0)
         }
         if (silenced && unsilenceOnGain) {
