@@ -1,3 +1,5 @@
+<img src="src-tauri/icons/icon.png" alt="Mixtape logo: two cassettes" width="120">
+
 # Cloudless Mixtape App
 
 The Android app for [Cloudless Mixtape](https://github.com/MadisonMedia/cloudless-mixtape). It shows the Mixtape card and turns the phone into a [Music Assistant](https://www.music-assistant.io) player.

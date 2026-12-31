@@ -372,7 +372,7 @@ class PlaybackService : MediaSessionService() {
         )
       }
       val notification = NotificationCompat.Builder(this@PlaybackService, REMOTE_CHANNEL_ID)
-        .setSmallIcon(androidx.media3.session.R.drawable.media3_notification_small_icon)
+        .setSmallIcon(R.drawable.ic_notification)
         .setContentTitle(info.optString("title").ifEmpty { player.line() })
         .setContentText(player.artistLine())
         .setSubText(player.line())

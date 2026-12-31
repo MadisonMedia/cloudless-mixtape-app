@@ -15,6 +15,7 @@ button:disabled{opacity:.5}
 #scan svg{flex:none;width:15rem;height:15rem;margin-right:2rem;border-radius:8px}
 main button:focus,main input:focus{outline:4px solid #fff;outline-offset:3px}
 .error{color:#ff8a80}.muted{color:#999}
+header{display:flex;align-items:center}.logo{width:6rem;height:6rem;margin-right:1.5rem}
 [hidden]{display:none!important}
 body.with-card main{display:none}
 #card{height:100vh}
@@ -24,7 +25,7 @@ body.with-card main{display:none}
 </head>
 <body>
 <main>
-  <h1>Mixtape</h1>
+  <header><svg class="logo" aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512"><defs><linearGradient id="g" gradientUnits="userSpaceOnUse" x1="60" y1="460" x2="450" y2="70"><stop offset="0" stop-color="#7a1fa2"/><stop offset=".55" stop-color="#dd2f8c"/><stop offset="1" stop-color="#ff96b4"/></linearGradient><mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><g transform="rotate(-8 214 316) translate(214 316) scale(.80) translate(-256 -256)"><rect x="24" y="92" width="464" height="328" rx="60" fill="#fff"/><path d="M130 440l28-62a24 24 0 0 1 22-14h152a24 24 0 0 1 22 14l28 62z" fill="#000"/><rect x="98" y="168" width="316" height="124" rx="62" fill="#000"/><circle cx="160" cy="230" r="30" fill="#fff"/><circle cx="352" cy="230" r="30" fill="#fff"/></g></mask><mask id="n" maskUnits="userSpaceOnUse" x="0" y="0" width="512" height="512"><g transform="rotate(9 318 190) translate(318 190) scale(.74) translate(-256 -256)"><rect x="24" y="92" width="464" height="328" rx="60" fill="#fff"/></g><g transform="rotate(-8 214 316) translate(214 316) scale(.80) translate(-256 -256)"><rect x="-6" y="62" width="524" height="388" rx="90"/></g></mask></defs><rect width="512" height="512" fill="url(#g)" mask="url(#n)"/><rect width="512" height="512" fill="url(#g)" mask="url(#m)"/></svg><h1>Mixtape</h1></header>
   <section id="signin" hidden>
     <div id="scan" hidden>
       <svg role="img" aria-label="QR-Code"><rect x="-4" y="-4" width="100%" height="100%" fill="#fff"/><path fill="#000"/></svg>
