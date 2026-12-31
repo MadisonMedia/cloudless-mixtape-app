@@ -524,7 +524,7 @@ class PlaybackService : MediaSessionService() {
     // only cover Media3's notification (no lock screen controls).
     if (Build.VERSION.SDK_INT >= 29 && foregroundServiceType != 0) return
     val notification = Notification.Builder(this, CHANNEL_ID)
-      .setSmallIcon(R.mipmap.ic_launcher)
+      .setSmallIcon(R.drawable.ic_notification)
       .setContentTitle("Mixtape Dev")
       .setContentText("Verbunden mit Music Assistant")
       .setOngoing(true)
