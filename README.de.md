@@ -13,7 +13,7 @@ Die Android-App zu [Cloudless Mixtape](https://github.com/MadisonMedia/cloudless
 - **Die Mixtape-Card als App.** Die Card kommt von deinem Home Assistant, neue Versionen der Card kommen also ohne neue App. Die App behält eine Kopie und startet auch ohne Verbindung.
 - **Das Handy als Lautsprecher.** Es spielt als Sendspin-Player von Music Assistant, allein oder in einer Gruppe mit anderen Lautsprechern.
 - **Mediensteuerung des Systems.** Benachrichtigung, Sperrbildschirm und Kopfhörertasten steuern das Handy. Andere Lautsprecher, die gerade spielen, erscheinen dort ebenfalls und lassen sich vom Handy aus steuern.
-- **Spielt ohne Verbindung weiter.** Spielt das Handy allein, hält es die nächsten Songs im Speicher und spielt weiter, wenn das Netz weg ist. Dafür braucht es ein angepasstes Music Assistant, das noch nicht veröffentlicht ist.
+- **Spielt ohne Verbindung weiter.** Spielt das Handy allein, hält es die nächsten Songs im Speicher und spielt weiter, wenn das Netz weg ist. Dafür braucht es den [Cloudless Mixtape Server](https://github.com/MadisonMedia/cloudless-mixtape-server).
 
 ## Voraussetzungen
 
